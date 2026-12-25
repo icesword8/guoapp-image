@@ -49,6 +49,9 @@ public class MainActivity extends Activity {
     final LruCache<String, Bitmap> cache = new LruCache<String, Bitmap>(64 * 1024 * 1024) {
         protected int sizeOf(String k, Bitmap v) { return v.getByteCount(); }
     };
+    final LruCache<String, Bitmap> blurredCache = new LruCache<String, Bitmap>(32 * 1024 * 1024) {
+        protected int sizeOf(String k, Bitmap v) { return v.getByteCount(); }
+    };
     ModuleEngine engine;
     List<ModuleEngine.Module> modules = new ArrayList<>();
     ModuleEngine.Module current;
@@ -111,7 +114,7 @@ public class MainActivity extends Activity {
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
         titleBar = new TextView(this);
-        titleBar.setText("小果图站 v1.3.3");
+        titleBar.setText("小果图站 v1.3.4");
         titleBar.setTextColor(Color.WHITE); titleBar.setTextSize(20);
         titleBar.setTypeface(null, android.graphics.Typeface.BOLD);
         titleBar.setPadding(dp(16), dp(14), dp(8), dp(6));
@@ -173,16 +176,15 @@ public class MainActivity extends Activity {
                 img = (ImageView) vs[0]; tv = (TextView) vs[1];
                 ModuleEngine.Item it = items.get(i);
                 tv.setText(it.title);
-                String tag = it.cover + "|cover";
-                if (!tag.equals(img.getTag())) {
+                String tag = it.cover + "|cover|" + (blurCovers ? "blur" : "clear");
+                Bitmap cachedBmp = cache.get(it.cover);
+                if (cachedBmp != null) {
                     img.setTag(tag);
-                    Bitmap cachedBmp = cache.get(it.cover);
-                    if (cachedBmp != null)
-                        img.setImageBitmap(blurCovers ? blurBitmap(cachedBmp) : cachedBmp);
-                    else {
-                        img.setImageBitmap(null);
-                        loadBitmap(it.cover, img, it.referer);
-                    }
+                    img.setImageBitmap(coverBitmap(it.cover, cachedBmp));
+                } else if (!tag.equals(img.getTag())) {
+                    img.setTag(tag);
+                    img.setImageBitmap(null);
+                    loadBitmap(it.cover, img, it.referer);
                 }
                 return cell;
             }
@@ -261,6 +263,16 @@ public class MainActivity extends Activity {
             b.setOnLongClickListener(v -> { showModuleActions(m); return true; });
             moduleBar.addView(b);
         }
+    }
+
+    Bitmap coverBitmap(String url, Bitmap bmp) {
+        if (!blurCovers) return bmp;
+        Bitmap blurred = blurredCache.get(url);
+        if (blurred == null) {
+            blurred = blurBitmap(bmp);
+            blurredCache.put(url, blurred);
+        }
+        return blurred;
     }
 
     Bitmap blurBitmap(Bitmap bmp) {
@@ -494,7 +506,8 @@ public class MainActivity extends Activity {
 
         col.addView(sectionTitle("存储"));
         long cacheBytes = dirSize(new java.io.File(getCacheDir(), "images2"))
-            + dirSize(new java.io.File(getCacheDir(), "lists"));
+            + dirSize(new java.io.File(getCacheDir(), "lists"))
+            + dirSize(new java.io.File(getCacheDir(), "thumbs"));
         col.addView(actionRow("清理缓存（图片+列表）",
             String.format(java.util.Locale.CHINA, "当前 %.1f MB", cacheBytes / 1048576.0),
             () -> {
@@ -502,13 +515,14 @@ public class MainActivity extends Activity {
                 deleteRecursive(new java.io.File(getCacheDir(), "lists"));
                 deleteRecursive(new java.io.File(getCacheDir(), "thumbs"));
                 cache.evictAll();
+                blurredCache.evictAll();
                 Toast.makeText(this, "缓存已清理", Toast.LENGTH_SHORT).show();
                 showSettings();
             }));
 
         col.addView(sectionTitle("关于"));
         TextView about = new TextView(this);
-        about.setText("小果图站 v1.3.3\n模块化图站浏览器");
+        about.setText("小果图站 v1.3.4\n模块化图站浏览器");
         about.setTextColor(Color.rgb(180, 180, 180)); about.setTextSize(14);
         col.addView(about);
 
@@ -657,17 +671,21 @@ public class MainActivity extends Activity {
             pool.execute(() -> {
                 if (it.cover == null || cache.get(it.cover) != null) return;
                 try {
+                    Bitmap bmp = null;
                     java.io.File tf = thumbFile(it.cover);
                     if (tf != null && tf.exists() && tf.length() > 0) {
-                        Bitmap bmp = BitmapFactory.decodeFile(tf.getPath());
-                        if (bmp != null) cache.put(it.cover, bmp);
+                        bmp = BitmapFactory.decodeFile(tf.getPath());
                     } else {
                         java.io.File f = cacheFile(it.cover);
                         if (f != null && f.exists() && f.length() > 0) {
-                            Bitmap bmp = decodeThumb(it.cover,
+                            bmp = decodeThumb(it.cover,
                                 java.nio.file.Files.readAllBytes(f.toPath()));
-                            if (bmp != null) cache.put(it.cover, bmp);
                         }
+                    }
+                    if (bmp != null) {
+                        cache.put(it.cover, bmp);
+                        if (blurCovers && blurredCache.get(it.cover) == null)
+                            blurredCache.put(it.cover, blurBitmap(bmp));
                     }
                 } catch (Exception ignored) {}
                 ui.post(() -> adapter.notifyDataSetChanged());
@@ -1118,14 +1136,14 @@ public class MainActivity extends Activity {
         Bitmap cached = cache.get(url);
         if (cached != null) {
             Object tag = img.getTag();
-            boolean isCover = tag != null && tag.toString().endsWith("|cover");
-            img.setImageBitmap(isCover && blurCovers ? blurBitmap(cached) : cached);
+            boolean isCover = tag != null && tag.toString().contains("|cover|");
+            img.setImageBitmap(isCover ? coverBitmap(url, cached) : cached);
             return;
         }
         pool.execute(() -> {
             try {
                 Object tag0 = img.getTag();
-                boolean isCover0 = tag0 != null && tag0.toString().endsWith("|cover");
+                boolean isCover0 = tag0 != null && tag0.toString().contains("|cover|");
                 if (isCover0) {
                     java.io.File tf = thumbFile(url);
                     if (tf != null && tf.exists() && tf.length() > 0) {
@@ -1135,7 +1153,7 @@ public class MainActivity extends Activity {
                             ui.post(() -> {
                                 Object tag = img.getTag();
                                 if (tag != null && tag.toString().startsWith(url))
-                                    img.setImageBitmap(blurCovers ? blurBitmap(tb) : tb);
+                                    img.setImageBitmap(coverBitmap(url, tb));
                             });
                             return;
                         }
@@ -1154,15 +1172,15 @@ public class MainActivity extends Activity {
                     }
                 }
                 Object tag1 = img.getTag();
-                boolean isCover1 = tag1 != null && tag1.toString().endsWith("|cover");
+                boolean isCover1 = tag1 != null && tag1.toString().contains("|cover|");
                 Bitmap bmp = isCover1 ? decodeThumb(url, data) : decode(data);
                 if (bmp != null) {
                     cache.put(url, bmp);
                     ui.post(() -> {
                         Object tag = img.getTag();
                         if (tag != null && tag.toString().startsWith(url)) {
-                            boolean isCover = tag.toString().endsWith("|cover");
-                            img.setImageBitmap(isCover && blurCovers ? blurBitmap(bmp) : bmp);
+                            boolean isCover = tag.toString().contains("|cover|");
+                            img.setImageBitmap(isCover ? coverBitmap(url, bmp) : bmp);
                         }
                     });
                 }
