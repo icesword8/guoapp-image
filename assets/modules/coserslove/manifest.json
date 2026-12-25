@@ -1,0 +1,24 @@
+{
+  "id": "coserslove",
+  "name": "Cosers爱",
+  "version": "1.2.0",
+  "description": "发现最美的二次元Cosplay照片",
+  "runtime": "js",
+  "api": 1,
+  "adult": true,
+  "hosts": [
+    "coserslove.com",
+    "img.coserslove.com"
+  ],
+  "capabilities": [
+    "cover",
+    "mediaAuth"
+  ],
+  "mediaAuthPaths": [
+    "/pic/",
+    "/videos/",
+    "/covers/"
+  ],
+  "baseUrl": "https://coserslove.com",
+  "allowEmptyCatalog": true
+}

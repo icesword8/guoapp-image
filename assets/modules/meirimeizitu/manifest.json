@@ -1,0 +1,22 @@
+{
+  "id": "meirimeizitu",
+  "name": "每日妹子图",
+  "version": "1.3.0",
+  "description": "每天分享好看的小姐姐 高清无水印",
+  "runtime": "js",
+  "api": 1,
+  "adult": true,
+  "hosts": [
+    "meizi5.com"
+  ],
+  "capabilities": [
+    "search",
+    "cover",
+    "mediaAuth"
+  ],
+  "baseUrl": "https://meizi5.com",
+  "allowEmptyCatalog": true,
+  "mediaAuthPaths": [
+    "/wp-content/"
+  ]
+}

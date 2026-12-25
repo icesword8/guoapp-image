@@ -1,0 +1,1172 @@
+package com.guoapp.image;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ContentValues;
+import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Color;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.MediaStore;
+import android.util.LruCache;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.AbsListView;
+import android.widget.BaseAdapter;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.GridView;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.TextView;
+import android.widget.Toast;
+import android.webkit.WebView;
+import android.webkit.JavascriptInterface;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public class MainActivity extends Activity {
+    final Handler ui = new Handler(Looper.getMainLooper());
+    final ExecutorService pool = Executors.newFixedThreadPool(6);
+    final LruCache<String, Bitmap> cache = new LruCache<String, Bitmap>(64 * 1024 * 1024) {
+        protected int sizeOf(String k, Bitmap v) { return v.getByteCount(); }
+    };
+    ModuleEngine engine;
+    List<ModuleEngine.Module> modules = new ArrayList<>();
+    ModuleEngine.Module current;
+    List<String[]> cats = new ArrayList<>();
+    String cat = "all";
+    int page = 0; boolean busy = false, ended = false;
+
+    final List<ModuleEngine.Item> items = new ArrayList<>();
+    GridView grid; BaseAdapter adapter; ProgressBar loading; TextView status, titleBar;
+    LinearLayout catBar, moduleBar;
+    ImageView backdrop;
+    Button eyeBtn;
+    ProgressBar topSpinner;
+    float pullStartY = -1;
+    FrameLayout settingsPage;
+    android.content.SharedPreferences prefs;
+    java.util.Set<String> disabledModules = new java.util.HashSet<>();
+    boolean blurCovers = true;
+
+    // viewer (小果播放器式：全屏沉浸，上下滑切图)
+    FrameLayout viewer; ImageView viewerImg; TextView viewerTitle, viewerCount;
+    List<ModuleEngine.Chapter> chapters = new ArrayList<>();
+    List<String> viewerUrls = new ArrayList<>();
+    int viewerIdx = 0; float touchY; String albumTitle = ""; String albumReferer = null;
+
+    String lastError = "";
+    WebView webFetcher; boolean webReady = false;
+    final java.util.Map<String, java.util.concurrent.CountDownLatch> webLatches = new java.util.concurrent.ConcurrentHashMap<>();
+    final java.util.Map<String, byte[]> webResults = new java.util.concurrent.ConcurrentHashMap<>();
+    final java.util.Map<String, StringBuilder> webChunks = new java.util.concurrent.ConcurrentHashMap<>();
+    int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        engine = new ModuleEngine(this);
+        prefs = getSharedPreferences("guoapp_image", MODE_PRIVATE);
+        disabledModules = new java.util.HashSet<>(
+            prefs.getStringSet("disabled_modules", new java.util.HashSet<>()));
+        blurCovers = prefs.getBoolean("blur_covers", true);
+        modules = engine.listModules();
+        modules.removeIf(m -> disabledModules.contains(m.id));
+        if (!modules.isEmpty()) current = modules.get(0);
+
+        FrameLayout frame = new FrameLayout(this);
+        backdrop = new ImageView(this);
+        backdrop.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        backdrop.setAlpha(0.35f);
+        frame.addView(backdrop, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(220), Gravity.TOP));
+        View shade = new View(this);
+        shade.setBackgroundColor(Color.argb(120, 16, 16, 18));
+        frame.addView(shade, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(220), Gravity.TOP));
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(Color.TRANSPARENT);
+        frame.addView(root);
+
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        titleBar = new TextView(this);
+        titleBar.setText("小果图站 v1.3.3");
+        titleBar.setTextColor(Color.WHITE); titleBar.setTextSize(20);
+        titleBar.setTypeface(null, android.graphics.Typeface.BOLD);
+        titleBar.setPadding(dp(16), dp(14), dp(8), dp(6));
+        top.addView(titleBar, new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        topSpinner = new ProgressBar(this);
+        topSpinner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(dp(24), dp(24));
+        spLp.setMargins(dp(4), 0, dp(4), 0);
+        top.addView(topSpinner, spLp);
+        eyeBtn = iconBtn(blurCovers ? "\uD83D\uDE48" : "\uD83D\uDC41");
+        eyeBtn.setOnClickListener(v -> {
+            blurCovers = !blurCovers;
+            prefs.edit().putBoolean("blur_covers", blurCovers).apply();
+            eyeBtn.setText(blurCovers ? "\uD83D\uDE48" : "\uD83D\uDC41");
+            adapter.notifyDataSetChanged();
+            Toast.makeText(this, blurCovers ? "封面模糊已开" : "封面模糊已关",
+                Toast.LENGTH_SHORT).show();
+        });
+        top.addView(eyeBtn);
+        Button globeBtn = iconBtn("\uD83C\uDF10");
+        globeBtn.setOnClickListener(v -> showSiteSwitcher());
+        top.addView(globeBtn);
+        Button gearBtn = iconBtn("\u2699");
+        gearBtn.setOnClickListener(v -> showSettings());
+        top.addView(gearBtn);
+        root.addView(top);
+
+        moduleBar = bar();
+        catBar = bar();
+        root.addView(scrollWrap(catBar));
+
+        FrameLayout body = new FrameLayout(this);
+        grid = new GridView(this);
+        grid.setNumColumns(3);
+        grid.setHorizontalSpacing(dp(4)); grid.setVerticalSpacing(dp(4));
+        grid.setPadding(dp(4), dp(4), dp(4), dp(4));
+        adapter = new BaseAdapter() {
+            public int getCount() { return items.size(); }
+            public Object getItem(int i) { return items.get(i); }
+            public long getItemId(int i) { return i; }
+            public View getView(int i, View convert, ViewGroup parent) {
+                LinearLayout cell; ImageView img; TextView tv;
+                if (convert == null) {
+                    cell = new LinearLayout(MainActivity.this);
+                    cell.setOrientation(LinearLayout.VERTICAL);
+                    img = new ImageView(MainActivity.this);
+                    img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    img.setLayoutParams(new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(160)));
+                    img.setBackgroundColor(Color.rgb(35, 35, 40));
+                    tv = new TextView(MainActivity.this);
+                    tv.setTextColor(Color.rgb(225, 225, 225)); tv.setTextSize(11);
+                    tv.setMaxLines(2); tv.setPadding(dp(2), dp(3), dp(2), dp(5));
+                    cell.addView(img); cell.addView(tv);
+                    cell.setTag(new View[]{img, tv});
+                } else cell = (LinearLayout) convert;
+                View[] vs = (View[]) cell.getTag();
+                img = (ImageView) vs[0]; tv = (TextView) vs[1];
+                ModuleEngine.Item it = items.get(i);
+                tv.setText(it.title);
+                String tag = it.cover + "|cover";
+                if (!tag.equals(img.getTag())) {
+                    img.setTag(tag);
+                    Bitmap cachedBmp = cache.get(it.cover);
+                    if (cachedBmp != null)
+                        img.setImageBitmap(blurCovers ? blurBitmap(cachedBmp) : cachedBmp);
+                    else {
+                        img.setImageBitmap(null);
+                        loadBitmap(it.cover, img, it.referer);
+                    }
+                }
+                return cell;
+            }
+        };
+        grid.setAdapter(adapter);
+        grid.setOnTouchListener((v, ev) -> {
+            if (ev.getAction() == android.view.MotionEvent.ACTION_DOWN
+                    && grid.getFirstVisiblePosition() == 0
+                    && (grid.getChildAt(0) == null || grid.getChildAt(0).getTop() >= 0))
+                pullStartY = ev.getY();
+            else if (ev.getAction() == android.view.MotionEvent.ACTION_UP
+                    && pullStartY >= 0) {
+                if (ev.getY() - pullStartY > dp(90)) {
+                    Toast.makeText(this, "刷新中…", Toast.LENGTH_SHORT).show();
+                    refreshCurrent();
+                }
+                pullStartY = -1;
+            }
+            return false;
+        });
+        grid.setOnItemClickListener((p, v, i, id) -> openAlbum(items.get(i)));
+        grid.setOnScrollListener(new AbsListView.OnScrollListener() {
+            public void onScrollStateChanged(AbsListView v, int s) {}
+            public void onScroll(AbsListView v, int first, int count, int total) {
+                if (total > 0 && first + count >= total - 6) loadMore();
+            }
+        });
+        body.addView(grid);
+        loading = new ProgressBar(this); loading.setVisibility(View.GONE);
+        status = new TextView(this);
+        status.setTextColor(Color.rgb(170, 170, 170)); status.setTextSize(12);
+        status.setGravity(Gravity.CENTER);
+        body.addView(status, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+        root.addView(body, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
+        setContentView(frame);
+        initWebFetcher();
+        buildViewer();
+        refreshModules();
+        selectModule(current);
+    }
+
+    LinearLayout bar() {
+        LinearLayout l = new LinearLayout(this);
+        l.setOrientation(LinearLayout.HORIZONTAL);
+        l.setPadding(dp(8), dp(4), dp(8), dp(6));
+        return l;
+    }
+
+    HorizontalScrollView scrollWrap(View v) {
+        HorizontalScrollView h = new HorizontalScrollView(this);
+        h.setHorizontalScrollBarEnabled(false);
+        h.addView(v);
+        return h;
+    }
+
+    Button chip(String text) {
+        Button b = new Button(this);
+        b.setText(text); b.setTextSize(13); b.setTextColor(Color.WHITE);
+        b.setBackgroundColor(Color.rgb(45, 45, 52));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+        lp.setMargins(dp(4), 0, dp(4), 0);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    void refreshModules() {
+        moduleBar.removeAllViews();
+        for (ModuleEngine.Module m : modules) {
+            Button b = chip(m.name);
+            if (current != null && m.id.equals(current.id))
+                b.setBackgroundColor(Color.rgb(200, 90, 40));
+            b.setOnClickListener(v -> selectModule(m));
+            b.setOnLongClickListener(v -> { showModuleActions(m); return true; });
+            moduleBar.addView(b);
+        }
+    }
+
+    Bitmap blurBitmap(Bitmap bmp) {
+        try {
+            Bitmap small = Bitmap.createScaledBitmap(bmp, 12, 12, true);
+            return Bitmap.createScaledBitmap(small, bmp.getWidth(), bmp.getHeight(), true);
+        } catch (Exception e) { return bmp; }
+    }
+
+    void loadBackdrop(ModuleEngine.Item it) {
+        if (it.cover == null || it.cover.isEmpty()) return;
+        pool.execute(() -> {
+            try {
+                java.io.File f = cacheFile(it.cover);
+                byte[] data;
+                if (f != null && f.exists() && f.length() > 0)
+                    data = java.nio.file.Files.readAllBytes(f.toPath());
+                else {
+                    try { data = fetchBytes(it.cover, it.referer); }
+                    catch (Exception e) { data = fetchViaWebView(it.cover); }
+                }
+                Bitmap bmp = decode(data);
+                if (bmp == null) return;
+                Bitmap small = Bitmap.createScaledBitmap(bmp, 24, 24, true);
+                Bitmap blurred = Bitmap.createScaledBitmap(small, 240, 240, true);
+                ui.post(() -> backdrop.setImageBitmap(blurred));
+            } catch (Exception ignored) {}
+        });
+    }
+
+    void saveDisabled() {
+        prefs.edit().putStringSet("disabled_modules", disabledModules).apply();
+    }
+
+    void reloadModules() {
+        modules = engine.listModules();
+        modules.removeIf(m -> disabledModules.contains(m.id));
+        if (current == null || disabledModules.contains(current.id))
+            current = modules.isEmpty() ? null : modules.get(0);
+        refreshModules();
+        selectModule(current);
+    }
+
+    void showModuleManager() {
+        List<ModuleEngine.Module> all = engine.listModules();
+        String[] names = new String[all.size()];
+        for (int i = 0; i < all.size(); i++) {
+            ModuleEngine.Module m = all.get(i);
+            names[i] = m.name + "  v" + m.version
+                + (disabledModules.contains(m.id) ? "（已禁用）" : "");
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("模块管理（点按操作）")
+            .setItems(names, (d, which) -> showModuleActions(all.get(which)))
+            .setNegativeButton("关闭", null)
+            .show();
+    }
+
+    void showModuleActions(ModuleEngine.Module m) {
+        boolean disabled = disabledModules.contains(m.id);
+        boolean builtin = m.dir != null && m.dir.startsWith("assets:");
+        List<String> actions = new ArrayList<>();
+        if (!disabled) actions.add("切换到此图站");
+        actions.add(disabled ? "启用" : "禁用");
+        if (!builtin) actions.add("卸载");
+        new AlertDialog.Builder(this)
+            .setTitle(m.name + "  v" + m.version + (builtin ? "（内置）" : ""))
+            .setItems(actions.toArray(new String[0]), (d, which) -> {
+                String a = actions.get(which);
+                if (a.equals("切换到此图站")) selectModule(m);
+                else if (a.equals("禁用")) {
+                    disabledModules.add(m.id); saveDisabled(); reloadModules();
+                    Toast.makeText(this, "已禁用 " + m.name, Toast.LENGTH_SHORT).show();
+                } else if (a.equals("启用")) {
+                    disabledModules.remove(m.id); saveDisabled(); reloadModules();
+                    Toast.makeText(this, "已启用 " + m.name, Toast.LENGTH_SHORT).show();
+                } else if (a.equals("卸载")) {
+                    new AlertDialog.Builder(this)
+                        .setTitle("卸载 " + m.name + "？")
+                        .setMessage("模块文件会被删除，可重新导入。")
+                        .setPositiveButton("卸载", (d2, w2) -> {
+                            deleteRecursive(new java.io.File(
+                                getFilesDir(), "modules/" + m.id));
+                            disabledModules.remove(m.id); saveDisabled();
+                            reloadModules();
+                            Toast.makeText(this, "已卸载 " + m.name,
+                                Toast.LENGTH_SHORT).show();
+                        })
+                        .setNegativeButton("取消", null)
+                        .show();
+                }
+            })
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    void deleteRecursive(java.io.File f) {
+        if (f.isDirectory()) {
+            java.io.File[] kids = f.listFiles();
+            if (kids != null) for (java.io.File k : kids) deleteRecursive(k);
+        }
+        f.delete();
+    }
+
+    Button iconBtn(String glyph) {
+        Button b = new Button(this);
+        b.setText(glyph); b.setTextSize(19); b.setTextColor(Color.WHITE);
+        android.graphics.drawable.GradientDrawable bg =
+            new android.graphics.drawable.GradientDrawable();
+        bg.setShape(android.graphics.drawable.GradientDrawable.OVAL);
+        bg.setColor(Color.argb(70, 255, 255, 255));
+        b.setBackground(bg);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(42), dp(42));
+        lp.setMargins(dp(4), dp(8), dp(4), dp(4));
+        b.setLayoutParams(lp);
+        b.setPadding(0, 0, 0, 0);
+        return b;
+    }
+
+    void showSiteSwitcher() {
+        List<ModuleEngine.Module> all = engine.listModules();
+        all.removeIf(m -> disabledModules.contains(m.id));
+        String[] names = new String[all.size()];
+        for (int i = 0; i < all.size(); i++) {
+            ModuleEngine.Module m = all.get(i);
+            names[i] = (current != null && m.id.equals(current.id) ? "\u2713 " : "    ")
+                + m.name + "  v" + m.version;
+        }
+        new AlertDialog.Builder(this)
+            .setTitle("切换图站")
+            .setItems(names, (d, which) -> selectModule(all.get(which)))
+            .setNegativeButton("取消", null)
+            .show();
+    }
+
+    long dirSize(java.io.File f) {
+        if (f.isFile()) return f.length();
+        long total = 0;
+        java.io.File[] kids = f.listFiles();
+        if (kids != null) for (java.io.File k : kids) total += dirSize(k);
+        return total;
+    }
+
+    void showSettings() {
+        if (settingsPage != null) {
+            ((ViewGroup) settingsPage.getParent()).removeView(settingsPage);
+        }
+        settingsPage = new FrameLayout(this);
+        settingsPage.setBackgroundColor(Color.rgb(16, 16, 18));
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(16), dp(16), dp(16), dp(24));
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView t = new TextView(this);
+        t.setText("设置"); t.setTextColor(Color.WHITE); t.setTextSize(22);
+        t.setTypeface(null, android.graphics.Typeface.BOLD);
+        head.addView(t, new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        Button close = iconBtn("\u2715");
+        close.setOnClickListener(v -> settingsPage.setVisibility(View.GONE));
+        head.addView(close);
+        col.addView(head);
+
+        col.addView(sectionTitle("显示"));
+        col.addView(switchRow("封面模糊", "列表封面毛玻璃，点进图集不模糊", blurCovers,
+            checked -> {
+                blurCovers = checked;
+                prefs.edit().putBoolean("blur_covers", checked).apply();
+                eyeBtn.setText(checked ? "\uD83D\uDE48" : "\uD83D\uDC41");
+                adapter.notifyDataSetChanged();
+            }));
+
+        col.addView(sectionTitle("模块管理"));
+        List<ModuleEngine.Module> all = engine.listModules();
+        for (ModuleEngine.Module m : all) {
+            boolean builtin = m.dir != null && m.dir.startsWith("assets:");
+            LinearLayout card = new LinearLayout(this);
+            card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(dp(12), dp(10), dp(12), dp(10));
+            android.graphics.drawable.GradientDrawable cbg =
+                new android.graphics.drawable.GradientDrawable();
+            cbg.setCornerRadius(dp(12));
+            cbg.setColor(Color.rgb(32, 32, 38));
+            card.setBackground(cbg);
+            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            clp.setMargins(0, dp(6), 0, dp(6));
+            card.setLayoutParams(clp);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView name = new TextView(this);
+            name.setText(m.name + "  v" + m.version + (builtin ? " · 内置" : ""));
+            name.setTextColor(Color.WHITE); name.setTextSize(16);
+            row.addView(name, new LinearLayout.LayoutParams(0,
+                ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+            android.widget.Switch sw = new android.widget.Switch(this);
+            sw.setChecked(!disabledModules.contains(m.id));
+            sw.setOnCheckedChangeListener((btn, checked) -> {
+                if (checked) disabledModules.remove(m.id);
+                else disabledModules.add(m.id);
+                saveDisabled(); reloadModules();
+            });
+            row.addView(sw);
+            card.addView(row);
+
+            if (!builtin) {
+                Button uninstall = chip("卸载");
+                uninstall.setTextColor(Color.rgb(255, 110, 110));
+                uninstall.setOnClickListener(v -> new AlertDialog.Builder(this)
+                    .setTitle("卸载 " + m.name + "？")
+                    .setMessage("模块文件会被删除，可重新导入。")
+                    .setPositiveButton("卸载", (d, w) -> {
+                        deleteRecursive(new java.io.File(getFilesDir(), "modules/" + m.id));
+                        disabledModules.remove(m.id); saveDisabled();
+                        reloadModules(); showSettings();
+                    })
+                    .setNegativeButton("取消", null).show());
+                card.addView(uninstall);
+            }
+            col.addView(card);
+        }
+        Button importBtn = chip("＋ 导入模块 zip");
+        importBtn.setOnClickListener(v -> pickZip());
+        col.addView(importBtn);
+
+        col.addView(sectionTitle("存储"));
+        long cacheBytes = dirSize(new java.io.File(getCacheDir(), "images2"))
+            + dirSize(new java.io.File(getCacheDir(), "lists"));
+        col.addView(actionRow("清理缓存（图片+列表）",
+            String.format(java.util.Locale.CHINA, "当前 %.1f MB", cacheBytes / 1048576.0),
+            () -> {
+                deleteRecursive(new java.io.File(getCacheDir(), "images2"));
+                deleteRecursive(new java.io.File(getCacheDir(), "lists"));
+                deleteRecursive(new java.io.File(getCacheDir(), "thumbs"));
+                cache.evictAll();
+                Toast.makeText(this, "缓存已清理", Toast.LENGTH_SHORT).show();
+                showSettings();
+            }));
+
+        col.addView(sectionTitle("关于"));
+        TextView about = new TextView(this);
+        about.setText("小果图站 v1.3.3\n模块化图站浏览器");
+        about.setTextColor(Color.rgb(180, 180, 180)); about.setTextSize(14);
+        col.addView(about);
+
+        scroll.addView(col);
+        settingsPage.addView(scroll);
+        ((ViewGroup) getWindow().getDecorView()).addView(settingsPage,
+            new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    TextView sectionTitle(String text) {
+        TextView t = new TextView(this);
+        t.setText(text); t.setTextColor(Color.rgb(150, 150, 160)); t.setTextSize(13);
+        t.setPadding(0, dp(20), 0, dp(6));
+        return t;
+    }
+
+    interface SwitchCallback { void onChange(boolean checked); }
+
+    View switchRow(String title, String desc, boolean checked, SwitchCallback cb) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title); t.setTextColor(Color.WHITE); t.setTextSize(16);
+        TextView d = new TextView(this);
+        d.setText(desc); d.setTextColor(Color.rgb(150, 150, 160)); d.setTextSize(12);
+        texts.addView(t); texts.addView(d);
+        row.addView(texts, new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        android.widget.Switch sw = new android.widget.Switch(this);
+        sw.setChecked(checked);
+        sw.setOnCheckedChangeListener((btn, c) -> cb.onChange(c));
+        row.addView(sw);
+        return row;
+    }
+
+    View actionRow(String title, String desc, Runnable action) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(0, dp(8), 0, dp(8));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView t = new TextView(this);
+        t.setText(title); t.setTextColor(Color.WHITE); t.setTextSize(16);
+        TextView d = new TextView(this);
+        d.setText(desc); d.setTextColor(Color.rgb(150, 150, 160)); d.setTextSize(12);
+        texts.addView(t); texts.addView(d);
+        row.addView(texts, new LinearLayout.LayoutParams(0,
+            ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        TextView arrow = new TextView(this);
+        arrow.setText("\u203A"); arrow.setTextColor(Color.rgb(150, 150, 160));
+        arrow.setTextSize(22);
+        row.addView(arrow);
+        row.setOnClickListener(v -> action.run());
+        return row;
+    }
+
+    void selectModule(ModuleEngine.Module m) {
+        if (m == null) { status.setText("没有模块，点右上角导入"); return; }
+        current = m;
+        refreshModules();
+        topSpinner.setVisibility(View.VISIBLE);
+        pool.execute(() -> {
+            try {
+                List<String[]> cs = engine.categories(m);
+                ui.post(() -> {
+                    cats = cs;
+                    catBar.removeAllViews();
+                    for (String[] c : cs) {
+                        Button b = chip(c[1]);
+                        b.setOnClickListener(v -> { cat = c[0]; reset(); });
+                        catBar.addView(b);
+                    }
+                    cat = cs.isEmpty() ? "all" : cs.get(0)[0];
+                    reset();
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    topSpinner.setVisibility(View.GONE);
+                    Toast.makeText(this, "模块分类失败: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    java.io.File listCacheFile(ModuleEngine.Module m, String c, int p) {
+        java.io.File dir = new java.io.File(getCacheDir(), "lists");
+        dir.mkdirs();
+        String key = m.id + "_" + c.replaceAll("[^a-zA-Z0-9_-]", "_") + "_" + p;
+        return new java.io.File(dir, key + ".json");
+    }
+
+    List<ModuleEngine.Item> readListCache(ModuleEngine.Module m, String c, int p) {
+        try {
+            java.io.File f = listCacheFile(m, c, p);
+            if (!f.exists()) return null;
+            String text = new String(java.nio.file.Files.readAllBytes(f.toPath()), "UTF-8");
+            org.json.JSONArray arr = new org.json.JSONArray(text);
+            List<ModuleEngine.Item> out = new ArrayList<>();
+            for (int i = 0; i < arr.length(); i++) {
+                org.json.JSONObject o = arr.getJSONObject(i);
+                ModuleEngine.Item it = new ModuleEngine.Item();
+                it.sourceId = o.optString("sourceId");
+                it.title = o.optString("title");
+                it.cover = o.optString("cover");
+                it.intro = o.optString("intro");
+                it.referer = o.optString("referer");
+                out.add(it);
+            }
+            return out;
+        } catch (Exception e) { return null; }
+    }
+
+    void writeListCache(ModuleEngine.Module m, String c, int p,
+                        List<ModuleEngine.Item> list) {
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray();
+            for (ModuleEngine.Item it : list) {
+                org.json.JSONObject o = new org.json.JSONObject();
+                o.put("sourceId", it.sourceId); o.put("title", it.title);
+                o.put("cover", it.cover); o.put("intro", it.intro);
+                o.put("referer", it.referer);
+                arr.put(o);
+            }
+            java.nio.file.Files.write(listCacheFile(m, c, p).toPath(),
+                arr.toString().getBytes("UTF-8"));
+        } catch (Exception ignored) {}
+    }
+
+    boolean sameItems(List<ModuleEngine.Item> a, List<ModuleEngine.Item> b) {
+        if (a.size() != b.size()) return false;
+        for (int i = 0; i < a.size(); i++)
+            if (!String.valueOf(a.get(i).sourceId).equals(String.valueOf(b.get(i).sourceId))
+                    || !String.valueOf(a.get(i).title).equals(String.valueOf(b.get(i).title)))
+                return false;
+        return true;
+    }
+
+    void preloadCovers(List<ModuleEngine.Item> list) {
+        for (ModuleEngine.Item it : list) {
+            pool.execute(() -> {
+                if (it.cover == null || cache.get(it.cover) != null) return;
+                try {
+                    java.io.File tf = thumbFile(it.cover);
+                    if (tf != null && tf.exists() && tf.length() > 0) {
+                        Bitmap bmp = BitmapFactory.decodeFile(tf.getPath());
+                        if (bmp != null) cache.put(it.cover, bmp);
+                    } else {
+                        java.io.File f = cacheFile(it.cover);
+                        if (f != null && f.exists() && f.length() > 0) {
+                            Bitmap bmp = decodeThumb(it.cover,
+                                java.nio.file.Files.readAllBytes(f.toPath()));
+                            if (bmp != null) cache.put(it.cover, bmp);
+                        }
+                    }
+                } catch (Exception ignored) {}
+                ui.post(() -> adapter.notifyDataSetChanged());
+            });
+        }
+    }
+
+    void refreshCurrent() {
+        if (current == null || busy) return;
+        busy = true;
+        topSpinner.setVisibility(View.VISIBLE);
+        final ModuleEngine.Module m = current; final String c = cat;
+        pool.execute(() -> {
+            try {
+                List<ModuleEngine.Item> list = engine.catalog(m, 1, c);
+                writeListCache(m, c, 1, list);
+                ui.post(() -> {
+                    busy = false; topSpinner.setVisibility(View.GONE);
+                    if (m != current || !c.equals(cat)) return;
+                    if (!sameItems(items, list)) {
+                        items.clear(); items.addAll(list);
+                        page = 1; ended = list.isEmpty();
+                        adapter.notifyDataSetChanged();
+                        status.setText(items.size() + " 个图集");
+                    }
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    busy = false; topSpinner.setVisibility(View.GONE);
+                    Toast.makeText(this, "刷新失败: " + e.getMessage(),
+                        Toast.LENGTH_SHORT).show();
+                });
+            }
+        });
+    }
+
+    void reset() {
+        page = 0; ended = false; busy = false;
+        List<ModuleEngine.Item> cached = current == null ? null
+            : readListCache(current, cat, 1);
+        if (cached != null && !cached.isEmpty()) {
+            items.clear(); items.addAll(cached);
+            page = 1;
+            adapter.notifyDataSetChanged();
+            status.setText(items.size() + " 个图集");
+            loadBackdrop(items.get(0));
+            preloadCovers(cached);
+            refreshCurrent();
+        } else {
+            items.clear(); adapter.notifyDataSetChanged();
+            loadMore();
+        }
+    }
+
+    void loadMore() {
+        if (busy || ended || current == null) return;
+        busy = true; page++;
+        topSpinner.setVisibility(View.VISIBLE);
+        final int p = page; final String c = cat;
+        final ModuleEngine.Module m = current;
+        pool.execute(() -> {
+            try {
+                List<ModuleEngine.Item> list = engine.catalog(m, p, c);
+                writeListCache(m, c, p, list);
+                ui.post(() -> {
+                    busy = false; topSpinner.setVisibility(View.GONE);
+                    if (m != current || !c.equals(cat)) return;
+                    if (list.isEmpty()) { ended = true; status.setText("到底了"); return; }
+                    items.addAll(list);
+                    adapter.notifyDataSetChanged();
+                    if (!items.isEmpty()) loadBackdrop(items.get(0));
+                    status.setText(items.size() + " 个图集");
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    busy = false; topSpinner.setVisibility(View.GONE);
+                    status.setText("加载失败");
+                    Toast.makeText(this, "加载失败: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                });
+            }
+        });
+    }
+
+    void openAlbum(ModuleEngine.Item it) {
+        topSpinner.setVisibility(View.VISIBLE);
+        albumTitle = it.title; albumReferer = it.referer;
+        pool.execute(() -> {
+            try {
+                List<ModuleEngine.Chapter> chs = engine.detail(current, it.sourceId);
+                List<String> urls = new ArrayList<>();
+                for (ModuleEngine.Chapter ch : chs) urls.add(engine.resolve(current, ch));
+                ui.post(() -> {
+                    topSpinner.setVisibility(View.GONE);
+                    if (urls.isEmpty()) {
+                        Toast.makeText(this, "没取到图片", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    chapters = chs; viewerUrls = urls; viewerIdx = 0;
+                    viewer.setVisibility(View.VISIBLE);
+                    showViewer();
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    topSpinner.setVisibility(View.GONE);
+                    Toast.makeText(this, "打开失败: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                });
+            }
+        });
+    }
+
+    void buildViewer() {
+        viewer = new FrameLayout(this);
+        viewer.setBackgroundColor(Color.BLACK);
+        viewer.setVisibility(View.GONE);
+        viewerImg = new ImageView(this);
+        viewerImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        viewer.addView(viewerImg, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.VERTICAL);
+        topBar.setBackgroundColor(Color.argb(150, 0, 0, 0));
+        topBar.setPadding(dp(12), dp(10), dp(12), dp(8));
+        viewerTitle = new TextView(this);
+        viewerTitle.setTextColor(Color.WHITE); viewerTitle.setTextSize(15);
+        viewerTitle.setMaxLines(1);
+        viewerCount = new TextView(this);
+        viewerCount.setTextColor(Color.rgb(200, 200, 200)); viewerCount.setTextSize(12);
+        topBar.addView(viewerTitle); topBar.addView(viewerCount);
+        viewer.addView(topBar, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
+
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setGravity(Gravity.CENTER);
+        bottom.setBackgroundColor(Color.argb(150, 0, 0, 0));
+        bottom.setPadding(dp(8), dp(8), dp(8), dp(12));
+        Button prev = chip("上一张");
+        prev.setOnClickListener(v -> step(-1));
+        Button dlOne = chip("下载本张");
+        dlOne.setOnClickListener(v -> download(viewerIdx, viewerIdx));
+        Button dlAll = chip("下载全部");
+        dlAll.setOnClickListener(v -> download(0, viewerUrls.size() - 1));
+        Button next = chip("下一张");
+        next.setOnClickListener(v -> step(1));
+        Button close = chip("关闭");
+        close.setOnClickListener(v -> viewer.setVisibility(View.GONE));
+        bottom.addView(prev); bottom.addView(dlOne); bottom.addView(dlAll);
+        bottom.addView(next); bottom.addView(close);
+        viewer.addView(bottom, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+
+        viewer.setOnTouchListener((v, e) -> {
+            if (e.getAction() == MotionEvent.ACTION_DOWN) touchY = e.getY();
+            if (e.getAction() == MotionEvent.ACTION_UP) {
+                float dy = e.getY() - touchY;
+                if (dy < -70) step(1);
+                else if (dy > 70) step(-1);
+            }
+            return true;
+        });
+        ((ViewGroup) getWindow().getDecorView()).addView(viewer,
+            new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+    }
+
+    void step(int d) {
+        int n = viewerIdx + d;
+        if (n < 0 || n >= viewerUrls.size()) return;
+        viewerIdx = n;
+        showViewer();
+    }
+
+    void showViewer() {
+        viewerTitle.setText(albumTitle);
+        viewerCount.setText((viewerIdx + 1) + " / " + viewerUrls.size()
+            + "  · 上下滑切图");
+        String url = viewerUrls.get(viewerIdx);
+        viewerImg.setTag(url); viewerImg.setImageBitmap(null);
+        loadBitmap(url, viewerImg, albumReferer);
+    }
+
+    public void onBackPressed() {
+        if (settingsPage != null && settingsPage.getVisibility() == View.VISIBLE)
+            settingsPage.setVisibility(View.GONE);
+        else if (viewer != null && viewer.getVisibility() == View.VISIBLE)
+            viewer.setVisibility(View.GONE);
+        else super.onBackPressed();
+    }
+
+    // ---- download to gallery ----
+    void download(int from, int to) {
+        if (viewerUrls.isEmpty()) return;
+        Toast.makeText(this, "开始下载 " + (to - from + 1) + " 张…", Toast.LENGTH_SHORT).show();
+        pool.execute(() -> {
+            int ok = 0;
+            for (int i = from; i <= to; i++) {
+                try {
+                    byte[] data = fetchBytes(viewerUrls.get(i), albumReferer);
+                    String name = sanitize(albumTitle) + "_" + (i + 1) + extOf(viewerUrls.get(i));
+                    saveToGallery(name, data);
+                    ok++;
+                } catch (Exception ignored) {}
+            }
+            final int done = ok;
+            ui.post(() -> Toast.makeText(this,
+                "下载完成 " + done + " 张，已存相册 Pictures/小果图站",
+                Toast.LENGTH_LONG).show());
+        });
+    }
+
+    String sanitize(String s) {
+        String r = s.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+        return r.length() > 40 ? r.substring(0, 40) : (r.isEmpty() ? "image" : r);
+    }
+
+    String extOf(String url) {
+        String u = url.toLowerCase();
+        if (u.contains(".avif")) return ".avif";
+        if (u.contains(".png")) return ".png";
+        if (u.contains(".webp")) return ".webp";
+        return ".jpg";
+    }
+
+    byte[] fetchBytes(String url, String referer) throws Exception {
+        // 图片请求与列表请求用同一套完整浏览器头；被拒时自动换 Referer 有/无重试，
+        // 不靠逐版猜。全部失败时把真实状态码抛出来，方便一眼定位。
+        String ua = "Mozilla/5.0 (Linux; Android 14; Redmi K60 Ultra) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36";
+        String[] referers = (referer != null && !referer.isEmpty())
+            ? new String[]{referer, null} : new String[]{null};
+        int lastStatus = -1;
+        for (String ref : referers) {
+            HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestProperty("User-Agent", ua);
+            conn.setRequestProperty("Accept", "image/avif,image/webp,image/png,image/jpeg,*/*");
+            conn.setRequestProperty("Accept-Language", "zh-CN,zh;q=0.9");
+            conn.setRequestProperty("sec-ch-ua", "\"Chromium\";v=\"120\", \"Google Chrome\";v=\"120\", \"Not=A?Brand\";v=\"99\"");
+            conn.setRequestProperty("sec-ch-ua-mobile", "?1");
+            conn.setRequestProperty("sec-ch-ua-platform", "\"Android\"");
+            conn.setRequestProperty("Sec-Fetch-Dest", "image");
+            conn.setRequestProperty("Sec-Fetch-Mode", "no-cors");
+            conn.setRequestProperty("Sec-Fetch-Site", "same-site");
+            if (ref != null) conn.setRequestProperty("Referer", ref);
+            conn.setConnectTimeout(20000); conn.setReadTimeout(60000);
+            conn.setInstanceFollowRedirects(true);
+            lastStatus = conn.getResponseCode();
+            if (lastStatus >= 200 && lastStatus < 300) {
+                InputStream in = conn.getInputStream();
+                ByteArrayOutputStream out = new ByteArrayOutputStream();
+                byte[] buf = new byte[16384]; int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                in.close();
+                return out.toByteArray();
+            }
+            conn.disconnect();
+        }
+        throw new Exception("HTTP " + lastStatus + " " + url);
+    }
+
+    void saveToGallery(String name, byte[] data) throws Exception {
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+        v.put(MediaStore.Images.Media.MIME_TYPE,
+            name.endsWith(".avif") ? "image/avif" : name.endsWith(".png") ? "image/png" : "image/jpeg");
+        if (Build.VERSION.SDK_INT >= 29) {
+            v.put(MediaStore.Images.Media.RELATIVE_PATH,
+                Environment.DIRECTORY_PICTURES + "/小果图站");
+            Uri uri = getContentResolver().insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+            OutputStream o = getContentResolver().openOutputStream(uri);
+            o.write(data); o.close();
+        } else {
+            java.io.File dir = new java.io.File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "小果图站");
+            dir.mkdirs();
+            java.io.File f = new java.io.File(dir, name);
+            OutputStream o = new java.io.FileOutputStream(f);
+            o.write(data); o.close();
+            v.put(MediaStore.Images.Media.DATA, f.getAbsolutePath());
+            getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+        }
+    }
+
+    // ---- import module zip ----
+    void pickZip() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.setType("application/zip");
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        startActivityForResult(i, 42);
+    }
+
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != 42 || res != RESULT_OK || data == null) return;
+        Uri uri = data.getData();
+        pool.execute(() -> {
+            try {
+                InputStream in = getContentResolver().openInputStream(uri);
+                ModuleEngine.Module m = engine.importZip(in);
+                in.close();
+                ui.post(() -> {
+                    modules = engine.listModules();
+                    Toast.makeText(this, "模块已安装: " + m.name, Toast.LENGTH_SHORT).show();
+                    selectModule(m);
+                });
+            } catch (Exception e) {
+                ui.post(() -> Toast.makeText(this,
+                    "导入失败: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        });
+    }
+
+    java.io.File cacheFile(String url) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
+            byte[] d = md.digest(url.getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : d) sb.append(String.format("%02x", b));
+            java.io.File dir = new java.io.File(getCacheDir(), "images2");
+            dir.mkdirs();
+            return new java.io.File(dir, sb.toString());
+        } catch (Exception e) { return null; }
+    }
+
+    Bitmap decode(byte[] data) {
+        Bitmap bmp = BitmapFactory.decodeByteArray(data, 0, data.length);
+        if (bmp != null) return bmp;
+        try {
+            Class<?> dec = Class.forName("org.aomedia.avif.android.AvifDecoder");
+            Class<?> infoCls = Class.forName("org.aomedia.avif.android.AvifDecoder$Info");
+            java.nio.ByteBuffer buf = java.nio.ByteBuffer.allocateDirect(data.length);
+            buf.put(data); buf.flip();
+            Boolean isAvif = (Boolean) dec.getMethod("isAvifImage",
+                java.nio.ByteBuffer.class).invoke(null, buf);
+            if (isAvif != null && isAvif) {
+                Object info = infoCls.getDeclaredConstructor().newInstance();
+                buf.rewind();
+                Boolean ok = (Boolean) dec.getMethod("getInfo",
+                    java.nio.ByteBuffer.class, int.class, infoCls)
+                    .invoke(null, buf, data.length, info);
+                int w = infoCls.getField("width").getInt(info);
+                int h = infoCls.getField("height").getInt(info);
+                if (ok != null && ok && w > 0 && h > 0) {
+                    Bitmap out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    buf.rewind();
+                    Boolean done = (Boolean) dec.getMethod("decode",
+                        java.nio.ByteBuffer.class, int.class, Bitmap.class)
+                        .invoke(null, buf, data.length, out);
+                    if (done != null && done) return out;
+                }
+            }
+        } catch (Throwable t) { lastError = String.valueOf(t); }
+        if (Build.VERSION.SDK_INT >= 28) {
+            try {
+                android.graphics.ImageDecoder.Source src =
+                    android.graphics.ImageDecoder.createSource(java.nio.ByteBuffer.wrap(data));
+                return android.graphics.ImageDecoder.decodeBitmap(src,
+                    (decoder, info, source) -> decoder.setAllocator(
+                        android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE));
+            } catch (Exception ignored) {}
+        }
+        return null;
+    }
+
+    void initWebFetcher() {
+        webFetcher = new WebView(this);
+        webFetcher.getSettings().setJavaScriptEnabled(true);
+        webFetcher.getSettings().setUserAgentString(
+            "Mozilla/5.0 (Linux; Android 14; Redmi K60 Ultra) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+        webFetcher.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void chunk(String id, String b64) {
+                StringBuilder sb = webChunks.get(id);
+                if (sb != null) sb.append(b64);
+            }
+            @JavascriptInterface
+            public void done(String id, boolean ok) {
+                if (ok) {
+                    StringBuilder sb = webChunks.get(id);
+                    if (sb != null) {
+                        try { webResults.put(id, android.util.Base64.decode(sb.toString(), android.util.Base64.DEFAULT)); }
+                        catch (Exception ignored) {}
+                    }
+                }
+                java.util.concurrent.CountDownLatch l = webLatches.get(id);
+                if (l != null) l.countDown();
+            }
+        }, "Bridge");
+        webFetcher.setWebViewClient(new android.webkit.WebViewClient() {
+            public void onPageFinished(WebView view, String url) { webReady = true; }
+        });
+        webFetcher.loadUrl("https://coserslove.com/");
+    }
+
+    byte[] fetchViaWebView(String url) throws Exception {
+        for (int i = 0; i < 50 && !webReady; i++) Thread.sleep(200);
+        if (!webReady) throw new Exception("webview not ready");
+        final String id = String.valueOf(System.nanoTime());
+        webChunks.put(id, new StringBuilder());
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        webLatches.put(id, latch);
+        final String js = "fetch(" + org.json.JSONObject.quote(url) + ")"
+            + ".then(r=>{if(!r.ok)throw new Error(r.status);return r.arrayBuffer();})"
+            + ".then(buf=>{var bytes=new Uint8Array(buf);var bin='';"
+            + "for(var i=0;i<bytes.length;i+=32768){bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+32768));}"
+            + "var b64=btoa(bin);"
+            + "for(var j=0;j<b64.length;j+=100000){Bridge.chunk('" + id + "',b64.slice(j,j+100000));}"
+            + "Bridge.done('" + id + "',true);})"
+            + ".catch(e=>Bridge.done('" + id + "',false));";
+        ui.post(() -> webFetcher.evaluateJavascript(js, null));
+        if (!latch.await(30, java.util.concurrent.TimeUnit.SECONDS))
+            throw new Exception("webview fetch timeout");
+        byte[] data = webResults.remove(id);
+        webChunks.remove(id); webLatches.remove(id);
+        if (data == null || data.length == 0) throw new Exception("webview fetch failed");
+        return data;
+    }
+
+    java.io.File thumbFile(String url) {
+        java.io.File f = cacheFile(url);
+        if (f == null) return null;
+        java.io.File dir = new java.io.File(getCacheDir(), "thumbs");
+        dir.mkdirs();
+        return new java.io.File(dir, f.getName() + ".jpg");
+    }
+
+    Bitmap decodeThumb(String url, byte[] data) {
+        Bitmap bmp = decode(data);
+        if (bmp == null) return null;
+        int w = bmp.getWidth(), h = bmp.getHeight();
+        if (w > 360) {
+            Bitmap small = Bitmap.createScaledBitmap(bmp, 360, h * 360 / w, true);
+            try {
+                java.io.File tf = thumbFile(url);
+                if (tf != null) {
+                    java.io.FileOutputStream out = new java.io.FileOutputStream(tf);
+                    small.compress(Bitmap.CompressFormat.JPEG, 80, out);
+                    out.close();
+                }
+            } catch (Exception ignored) {}
+            return small;
+        }
+        return bmp;
+    }
+
+    void loadBitmap(String url, ImageView img, String referer) {
+        if (url == null || url.isEmpty()) return;
+        Bitmap cached = cache.get(url);
+        if (cached != null) {
+            Object tag = img.getTag();
+            boolean isCover = tag != null && tag.toString().endsWith("|cover");
+            img.setImageBitmap(isCover && blurCovers ? blurBitmap(cached) : cached);
+            return;
+        }
+        pool.execute(() -> {
+            try {
+                Object tag0 = img.getTag();
+                boolean isCover0 = tag0 != null && tag0.toString().endsWith("|cover");
+                if (isCover0) {
+                    java.io.File tf = thumbFile(url);
+                    if (tf != null && tf.exists() && tf.length() > 0) {
+                        Bitmap tb = BitmapFactory.decodeFile(tf.getPath());
+                        if (tb != null) {
+                            cache.put(url, tb);
+                            ui.post(() -> {
+                                Object tag = img.getTag();
+                                if (tag != null && tag.toString().startsWith(url))
+                                    img.setImageBitmap(blurCovers ? blurBitmap(tb) : tb);
+                            });
+                            return;
+                        }
+                    }
+                }
+                java.io.File f = cacheFile(url);
+                byte[] data = null;
+                if (f != null && f.exists() && f.length() > 0) {
+                    data = java.nio.file.Files.readAllBytes(f.toPath());
+                } else {
+                    try { data = fetchBytes(url, referer); }
+                    catch (Exception e) { data = fetchViaWebView(url); }
+                    if (f != null) {
+                        try { java.nio.file.Files.write(f.toPath(), data); }
+                        catch (Exception ignored) {}
+                    }
+                }
+                Object tag1 = img.getTag();
+                boolean isCover1 = tag1 != null && tag1.toString().endsWith("|cover");
+                Bitmap bmp = isCover1 ? decodeThumb(url, data) : decode(data);
+                if (bmp != null) {
+                    cache.put(url, bmp);
+                    ui.post(() -> {
+                        Object tag = img.getTag();
+                        if (tag != null && tag.toString().startsWith(url)) {
+                            boolean isCover = tag.toString().endsWith("|cover");
+                            img.setImageBitmap(isCover && blurCovers ? blurBitmap(bmp) : bmp);
+                        }
+                    });
+                }
+            } catch (Exception ignored) {}
+        });
+    }
+}
