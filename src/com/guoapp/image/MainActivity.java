@@ -202,7 +202,7 @@ public class MainActivity extends Activity {
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
         titleBar = new TextView(this);
-        titleBar.setText("小果图站 v1.6.9");
+        titleBar.setText("小果图站 v1.7.2");
         titleBar.setTextColor(Color.WHITE); titleBar.setTextSize(20);
         titleBar.setTypeface(null, android.graphics.Typeface.BOLD);
         titleBar.setPadding(dp(16), dp(14), dp(8), dp(6));
@@ -615,7 +615,7 @@ public class MainActivity extends Activity {
 
         col.addView(sectionTitle("关于"));
         TextView about = new TextView(this);
-        about.setText("小果图站 v1.6.9\n模块化图站浏览器");
+        about.setText("小果图站 v1.7.2\n模块化图站浏览器");
         about.setTextColor(Color.rgb(180, 180, 180)); about.setTextSize(14);
         col.addView(about);
 
@@ -963,16 +963,31 @@ public class MainActivity extends Activity {
             ? it.sourceId : null;
         pool.execute(() -> {
             try {
-                List<ModuleEngine.Chapter> chs = engine.detail(current, it.sourceId);
+                java.io.File df = new java.io.File(getCacheDir(),
+                    "detail2_" + Integer.toHexString(
+                        it.sourceId.hashCode()) + ".txt");
                 List<String> urls = new ArrayList<>();
-                for (ModuleEngine.Chapter ch : chs) urls.add(engine.resolve(current, ch));
+                List<ModuleEngine.Chapter> chs = new ArrayList<>();
+                if (df.exists() && df.length() > 0) {
+                    for (String line : java.nio.file.Files.readAllLines(
+                            df.toPath()))
+                        if (!line.trim().isEmpty()) urls.add(line.trim());
+                }
+                if (urls.isEmpty()) {
+                    chs = engine.detail(current, it.sourceId);
+                    for (ModuleEngine.Chapter ch : chs)
+                        urls.add(engine.resolve(current, ch));
+                    if (!urls.isEmpty())
+                        java.nio.file.Files.write(df.toPath(),
+                            String.join("\n", urls).getBytes("UTF-8"));
+                }
                 ui.post(() -> {
                     topSpinner.setVisibility(View.GONE);
                     if (urls.isEmpty()) {
                         Toast.makeText(this, "没取到图片", Toast.LENGTH_SHORT).show();
                         return;
                     }
-                    chapters = chs; viewerUrls = urls; viewerIdx = 0;
+                    viewerUrls = urls; viewerIdx = 0;
                     viewer.setVisibility(View.VISIBLE);
                     showViewer();
                 });
@@ -1053,7 +1068,7 @@ public class MainActivity extends Activity {
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.VERTICAL);
         topBar.setBackgroundColor(Color.argb(150, 0, 0, 0));
-        topBar.setPadding(dp(12), dp(10), dp(12), dp(8));
+        topBar.setPadding(dp(12), dp(38), dp(12), dp(8));
         viewerTitle = new TextView(this);
         viewerTitle.setTextColor(Color.WHITE); viewerTitle.setTextSize(15);
         viewerTitle.setMaxLines(1);
