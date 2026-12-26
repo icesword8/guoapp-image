@@ -46,6 +46,8 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     final Handler ui = new Handler(Looper.getMainLooper());
     final ExecutorService pool = Executors.newFixedThreadPool(6);
+    final ExecutorService catalogPool = Executors.newFixedThreadPool(2);
+    volatile boolean coverDiagShown = false;
     final LruCache<String, Bitmap> cache = new LruCache<String, Bitmap>(64 * 1024 * 1024) {
         protected int sizeOf(String k, Bitmap v) { return v.getByteCount(); }
     };
@@ -83,6 +85,9 @@ public class MainActivity extends Activity {
         java.util.Collections.synchronizedSet(new java.util.HashSet<>());
     volatile int fetchDone = 0, fetchTotal = 0;
     String albumDetailUrl = null;
+    volatile int coverGen = 0;
+    final java.util.Map<String, String> coverDetail =
+        new java.util.concurrent.ConcurrentHashMap<>();
     volatile boolean detailFetchPending = false;
 
     android.webkit.WebResourceResponse interceptCapture(
@@ -151,6 +156,9 @@ public class MainActivity extends Activity {
     String lastError = "";
     WebView webFetcher; boolean webReady = false;
     WebView pageFetcher;
+    WebView textFetcher;
+    volatile String textFetchUrl = "";
+    volatile boolean textLoaded = false;
     final java.util.Map<String, byte[]> capturedImages =
         new java.util.concurrent.ConcurrentHashMap<>();
     final java.util.Map<String, StringBuilder> pageChunks = new java.util.concurrent.ConcurrentHashMap<>();
@@ -194,7 +202,7 @@ public class MainActivity extends Activity {
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
         titleBar = new TextView(this);
-        titleBar.setText("小果图站 v1.5.4");
+        titleBar.setText("小果图站 v1.6.9");
         titleBar.setTextColor(Color.WHITE); titleBar.setTextSize(20);
         titleBar.setTypeface(null, android.graphics.Typeface.BOLD);
         titleBar.setPadding(dp(16), dp(14), dp(8), dp(6));
@@ -264,6 +272,9 @@ public class MainActivity extends Activity {
                 } else if (!tag.equals(img.getTag())) {
                     img.setTag(tag);
                     img.setImageBitmap(null);
+                    if (it.cover != null && it.sourceId != null
+                            && it.sourceId.startsWith("http"))
+                        coverDetail.put(it.cover, it.sourceId);
                     loadBitmap(it.cover, img, it.referer);
                 }
                 return cell;
@@ -304,6 +315,7 @@ public class MainActivity extends Activity {
         setContentView(frame);
         initWebFetcher();
         initPageFetcher();
+        initTextFetcher();
         ModuleEngine.webTextFetcher = url -> fetchTextViaWebView(url);
         buildViewer();
         refreshModules();
@@ -603,7 +615,7 @@ public class MainActivity extends Activity {
 
         col.addView(sectionTitle("关于"));
         TextView about = new TextView(this);
-        about.setText("小果图站 v1.5.4\n模块化图站浏览器");
+        about.setText("小果图站 v1.6.9\n模块化图站浏览器");
         about.setTextColor(Color.rgb(180, 180, 180)); about.setTextSize(14);
         col.addView(about);
 
@@ -668,10 +680,12 @@ public class MainActivity extends Activity {
 
     void selectModule(ModuleEngine.Module m) {
         if (m == null) { status.setText("没有模块，点右上角导入"); return; }
+        coverGen++;
+        busy = false;
         current = m;
         refreshModules();
         topSpinner.setVisibility(View.VISIBLE);
-        pool.execute(() -> {
+        catalogPool.execute(() -> {
             try {
                 List<String[]> cs = engine.categories(m);
                 ui.post(() -> {
@@ -747,7 +761,98 @@ public class MainActivity extends Activity {
         return true;
     }
 
+    volatile int listCaptureGen = -1;
+    void captureCoversFromList(List<ModuleEngine.Item> list) {
+        if (listCaptureGen == coverGen) return;
+        listCaptureGen = coverGen;
+        final List<ModuleEngine.Item> itemsCopy = new ArrayList<>(list);
+        catalogPool.execute(() -> {
+            try {
+                ui.post(() -> {
+                    pageFetcher.measure(
+                        View.MeasureSpec.makeMeasureSpec(1080,
+                            View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(2400,
+                            View.MeasureSpec.EXACTLY));
+                    pageFetcher.layout(0, 0, 1080, 2400);
+                    pageFetchUrl = "https://tw.8se.me/";
+                    pageLoaded = false;
+                    pageFetcher.loadUrl("https://tw.8se.me/");
+                });
+                for (int i = 0; i < 75 && !pageLoaded; i++)
+                    Thread.sleep(200);
+                Thread.sleep(4000);
+                final String id = String.valueOf(System.nanoTime());
+                pageChunks.put(id, new StringBuilder());
+                java.util.concurrent.CountDownLatch latch =
+                    new java.util.concurrent.CountDownLatch(1);
+                pageLatches.put(id, latch);
+                String js = "(function(){var out=[];"
+                    + "document.querySelectorAll('img').forEach(function(im){"
+                    + "var r=im.getBoundingClientRect();"
+                    + "if(r.width>50&&r.height>50)out.push({src:im.currentSrc||im.src,"
+                    + "x:r.x,y:r.y,w:r.width,h:r.height});});"
+                    + "PageBridge.chunk('" + id + "',JSON.stringify(out));"
+                    + "PageBridge.done('" + id + "');})()";
+                ui.post(() -> pageFetcher.evaluateJavascript(js, null));
+                latch.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                String json = pageChunks.remove(id).toString();
+                pageLatches.remove(id);
+                org.json.JSONArray arr = new org.json.JSONArray(json);
+                final Bitmap[] shot = new Bitmap[1];
+                java.util.concurrent.CountDownLatch shotLatch =
+                    new java.util.concurrent.CountDownLatch(1);
+                ui.post(() -> {
+                    shot[0] = Bitmap.createBitmap(1080, 2400,
+                        Bitmap.Config.ARGB_8888);
+                    pageFetcher.draw(new android.graphics.Canvas(shot[0]));
+                    shotLatch.countDown();
+                });
+                shotLatch.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                float scale = 1080f / pageFetcher.getWidth();
+                int got = 0;
+                for (ModuleEngine.Item it : itemsCopy) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        org.json.JSONObject o = arr.getJSONObject(i);
+                        if (!o.getString("src").equals(it.cover)) continue;
+                        int x = Math.max(0, (int)(o.getDouble("x") * scale));
+                        int y = Math.max(0, (int)(o.getDouble("y") * scale));
+                        int w = Math.min(1080 - x,
+                            (int)(o.getDouble("w") * scale));
+                        int h = Math.min(2400 - y,
+                            (int)(o.getDouble("h") * scale));
+                        if (w <= 0 || h <= 0) continue;
+                        Bitmap crop = Bitmap.createBitmap(shot[0], x, y, w, h);
+                        java.io.File f = cacheFile(it.cover);
+                        if (f != null) {
+                            java.io.FileOutputStream fos =
+                                new java.io.FileOutputStream(f);
+                            crop.compress(Bitmap.CompressFormat.JPEG, 90, fos);
+                            fos.close();
+                        }
+                        cache.put(it.cover, crop);
+                        got++;
+                        break;
+                    }
+                }
+                final int g = got;
+                ui.post(() -> {
+                    status.setText("封面截取 " + g + "/" + itemsCopy.size());
+                    adapter.notifyDataSetChanged();
+                });
+            } catch (Exception e) {
+                ui.post(() -> status.setText("封面截取失败: "
+                    + e.getMessage()));
+            }
+        });
+    }
+
     void preloadCovers(List<ModuleEngine.Item> list) {
+        for (ModuleEngine.Item it : list)
+            if (it.cover != null && it.cover.contains("xchina.io")) {
+                captureCoversFromList(list);
+                break;
+            }
         for (ModuleEngine.Item it : list) {
             pool.execute(() -> {
                 if (it.cover == null || cache.get(it.cover) != null) return;
@@ -779,7 +884,7 @@ public class MainActivity extends Activity {
         busy = true;
         topSpinner.setVisibility(View.VISIBLE);
         final ModuleEngine.Module m = current; final String c = cat;
-        pool.execute(() -> {
+        catalogPool.execute(() -> {
             try {
                 List<ModuleEngine.Item> list = engine.catalog(m, 1, c);
                 writeListCache(m, c, 1, list);
@@ -792,6 +897,7 @@ public class MainActivity extends Activity {
                         adapter.notifyDataSetChanged();
                         status.setText(items.size() + " 个图集");
                     }
+                    preloadCovers(list);
                 });
             } catch (Exception e) {
                 ui.post(() -> {
@@ -827,7 +933,7 @@ public class MainActivity extends Activity {
         topSpinner.setVisibility(View.VISIBLE);
         final int p = page; final String c = cat;
         final ModuleEngine.Module m = current;
-        pool.execute(() -> {
+        catalogPool.execute(() -> {
             try {
                 List<ModuleEngine.Item> list = engine.catalog(m, p, c);
                 writeListCache(m, c, p, list);
@@ -1501,11 +1607,37 @@ public class MainActivity extends Activity {
         });
     }
 
+    void initTextFetcher() {
+        textFetcher = new WebView(this);
+        textFetcher.getSettings().setJavaScriptEnabled(true);
+        textFetcher.getSettings().setDomStorageEnabled(true);
+        textFetcher.getSettings().setUserAgentString(
+            "Mozilla/5.0 (Linux; Android 14; Redmi K60 Ultra) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+        textFetcher.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void chunk(String id, String part) {
+                StringBuilder sb = pageChunks.get(id);
+                if (sb != null) sb.append(part);
+            }
+            @JavascriptInterface
+            public void done(String id) {
+                java.util.concurrent.CountDownLatch l = pageLatches.get(id);
+                if (l != null) l.countDown();
+            }
+        }, "PageBridge");
+        textFetcher.setWebViewClient(new android.webkit.WebViewClient() {
+            public void onPageFinished(WebView view, String url) {
+                if (url != null && url.startsWith(textFetchUrl))
+                    textLoaded = true;
+            }
+        });
+    }
+
     synchronized String fetchTextViaWebView(String url) throws Exception {
-        pageFetchUrl = url; pageLoaded = false;
-        ui.post(() -> pageFetcher.loadUrl(url));
-        for (int i = 0; i < 75 && !pageLoaded; i++) Thread.sleep(200);
-        if (!pageLoaded) throw new Exception("page load timeout");
+        textFetchUrl = url; textLoaded = false;
+        ui.post(() -> textFetcher.loadUrl(url));
+        for (int i = 0; i < 75 && !textLoaded; i++) Thread.sleep(200);
+        if (!textLoaded) throw new Exception("page load timeout");
         Thread.sleep(1200);
         final String id = String.valueOf(System.nanoTime());
         pageChunks.put(id, new StringBuilder());
@@ -1514,7 +1646,7 @@ public class MainActivity extends Activity {
         final String js = "(function(){var h=document.documentElement.outerHTML;"
             + "for(var j=0;j<h.length;j+=50000){PageBridge.chunk('" + id + "',h.slice(j,j+50000));}"
             + "PageBridge.done('" + id + "');})()";
-        ui.post(() -> pageFetcher.evaluateJavascript(js, null));
+        ui.post(() -> textFetcher.evaluateJavascript(js, null));
         if (!latch.await(20, java.util.concurrent.TimeUnit.SECONDS))
             throw new Exception("page extract timeout");
         String html = pageChunks.remove(id).toString();
@@ -1538,15 +1670,19 @@ public class MainActivity extends Activity {
     }
 
     static final java.util.concurrent.Semaphore fetchGate =
-        new java.util.concurrent.Semaphore(2);
+        new java.util.concurrent.Semaphore(4);
     byte[] fetchImageSmart(String url, String referer) throws Exception {
-        fetchGate.acquire();
+        if (!fetchGate.tryAcquire(25,
+                java.util.concurrent.TimeUnit.SECONDS))
+            throw new Exception("取图排队超时");
         try {
             return fetchImageSmartInner(url, referer);
         } catch (Exception e) {
-            Thread.sleep(2000);
-            return fetchImageSmartInner(url, referer);
+            throw e;
         } finally { fetchGate.release(); }
+    }
+    byte[] fetchCover(String url, String referer) throws Exception {
+        return fetchImageSmartInner(url, referer);
     }
     byte[] fetchImageSmartInner(String url, String referer) throws Exception {
         StringBuilder errs = new StringBuilder();
@@ -1571,55 +1707,54 @@ public class MainActivity extends Activity {
     // last resort: open the image page itself in the browser engine,
     // let its own scripts render/decrypt, then read the biggest img
     synchronized byte[] fetchImageViaPage(String url, String referer) throws Exception {
-        capturedImages.clear();
-        pageFetchUrl = url; pageLoaded = false;
-        ui.post(() -> pageFetcher.loadUrl(url));
-        for (int i = 0; i < 40 && !pageLoaded; i++) Thread.sleep(200);
+        ui.post(() -> {
+            pageFetcher.measure(
+                View.MeasureSpec.makeMeasureSpec(1080,
+                    View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(2400,
+                    View.MeasureSpec.EXACTLY));
+            pageFetcher.layout(0, 0, 1080, 2400);
+            pageFetchUrl = url; pageLoaded = false;
+            pageFetcher.loadUrl(url);
+        });
+        for (int i = 0; i < 75 && !pageLoaded; i++) Thread.sleep(200);
         if (!pageLoaded) throw new Exception("image page load timeout");
-        byte[] bestCap = null;
-        for (int i = 0; i < 15; i++) {
-            Thread.sleep(200);
-            for (byte[] d : capturedImages.values())
-                if (bestCap == null || d.length > bestCap.length) bestCap = d;
-            if (bestCap != null && bestCap.length > 20000) return bestCap;
+        Thread.sleep(1500);
+        final Bitmap[] shot = new Bitmap[1];
+        java.util.concurrent.CountDownLatch latch =
+            new java.util.concurrent.CountDownLatch(1);
+        ui.post(() -> {
+            shot[0] = Bitmap.createBitmap(1080, 2400,
+                Bitmap.Config.ARGB_8888);
+            pageFetcher.draw(new android.graphics.Canvas(shot[0]));
+            latch.countDown();
+        });
+        latch.await(10, java.util.concurrent.TimeUnit.SECONDS);
+        // trim black bars top/bottom
+        int top = 0, bottom = 2399;
+        int[] row = new int[1080];
+        while (top < 2000) {
+            shot[0].getPixels(row, 0, 1080, 0, top, 1080, 1);
+            long sum = 0;
+            for (int px : row) sum += ((px >> 16) & 255)
+                + ((px >> 8) & 255) + (px & 255);
+            if (sum / 1080 > 15) break;
+            top += 2;
         }
-        final String id = String.valueOf(System.nanoTime());
-        pageChunks.put(id, new StringBuilder());
-        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
-        pageLatches.put(id, latch);
-        final String js = "(async function(){"
-            + "function sendB64(b64){for(var j=0;j<b64.length;j+=100000){PageBridge.chunk('"
-            + id + "',b64.slice(j,j+100000));}}"
-            + "function send(buf){var bytes=new Uint8Array(buf);var bin='';"
-            + "for(var i=0;i<bytes.length;i+=32768){bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+32768));}"
-            + "sendB64(btoa(bin));}"
-            + "try{"
-            + "var imgs=[].slice.call(document.querySelectorAll('img'))"
-            + ".filter(function(im){return im.naturalWidth>200;})"
-            + ".sort(function(a,b){return b.naturalWidth*b.naturalHeight-a.naturalWidth*a.naturalHeight;});"
-            + "if(!imgs.length)throw new Error('no rendered img, total='"
-            + "+document.querySelectorAll('img').length+' title='+document.title);"
-            + "var img=imgs[0];"
-            + "try{var c=document.createElement('canvas');"
-            + "c.width=img.naturalWidth;c.height=img.naturalHeight;"
-            + "c.getContext('2d').drawImage(img,0,0);"
-            + "sendB64(c.toDataURL('image/jpeg',0.92).split(',')[1]);}"
-            + "catch(e1){throw new Error('canvas:'+e1.message+' src='+(img.currentSrc||img.src).slice(0,120));}"
-            + "var ct=r.headers.get('content-type')||'';"
-            + "if(ct.indexOf('image')!==0)throw new Error('img fetch ct='+ct+' src='+(img.currentSrc||img.src));"
-            + "send(await r.arrayBuffer());}"
-            + "}catch(e){PageBridge.chunk('" + id + "','ERR:'+e.message);}"
-            + "PageBridge.done('" + id + "');})()";
-        ui.post(() -> pageFetcher.evaluateJavascript(js, null));
-        if (!latch.await(5, java.util.concurrent.TimeUnit.SECONDS))
-            throw new Exception("image extract timeout");
-        String b64 = pageChunks.remove(id).toString();
-        pageLatches.remove(id);
-        if (b64.startsWith("ERR:"))
-            throw new Exception(b64.substring(4)
-                + " captured=" + capturedImages.size());
-        if (b64.isEmpty()) throw new Exception("image fetch empty");
-        return android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
+        while (bottom > top + 100) {
+            shot[0].getPixels(row, 0, 1080, 0, bottom, 1080, 1);
+            long sum = 0;
+            for (int px : row) sum += ((px >> 16) & 255)
+                + ((px >> 8) & 255) + (px & 255);
+            if (sum / 1080 > 15) break;
+            bottom -= 2;
+        }
+        Bitmap crop = Bitmap.createBitmap(shot[0], 0, top, 1080,
+            bottom - top);
+        java.io.ByteArrayOutputStream out =
+            new java.io.ByteArrayOutputStream();
+        crop.compress(Bitmap.CompressFormat.JPEG, 90, out);
+        return out.toByteArray();
     }
 
     byte[] fetchViaWebView(String url) throws Exception {
@@ -1675,15 +1810,17 @@ public class MainActivity extends Activity {
 
     void loadBitmap(String url, ImageView img, String referer) {
         if (url == null || url.isEmpty()) return;
+        Object tagTop = img.getTag();
         Bitmap cached = cache.get(url);
         if (cached != null) {
-            Object tag = img.getTag();
-            boolean isCover = tag != null && tag.toString().contains("|cover|");
+            boolean isCover = tagTop != null && tagTop.toString().contains("|cover|");
             img.setImageBitmap(isCover ? coverBitmap(url, cached) : cached);
             return;
         }
+        final int gen = coverGen;
         pool.execute(() -> {
             try {
+                if (gen != coverGen) return;
                 Object tag0 = img.getTag();
                 boolean isCover0 = tag0 != null && tag0.toString().contains("|cover|");
                 if (isCover0) {
@@ -1708,7 +1845,8 @@ public class MainActivity extends Activity {
                     if (!isImageData(data)) { f.delete(); data = null; }
                 }
                 if (data == null) {
-                    data = fetchImageSmart(url, referer);
+                    data = isCover0 ? fetchCover(url, referer)
+                        : fetchImageSmart(url, referer);
                     if (f != null) {
                         try { java.nio.file.Files.write(f.toPath(), data); }
                         catch (Exception ignored) {}
@@ -1740,6 +1878,16 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 Object tag = img.getTag();
                 boolean isCover = tag != null && tag.toString().contains("|cover|");
+                if (isCover && !coverDiagShown) {
+                    coverDiagShown = true;
+                    final String msg = "封面失败: " + e.getMessage()
+                        + " | " + url;
+                    ui.post(() -> {
+                        status.setText(msg);
+                        Toast.makeText(this, msg,
+                            Toast.LENGTH_LONG).show();
+                    });
+                }
                 if (!isCover) {
                     markWebHost(url);
                     ui.post(() -> {
