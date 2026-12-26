@@ -156,7 +156,7 @@ public class MainActivity extends Activity {
     String lastError = "";
     WebView webFetcher; boolean webReady = false;
     WebView pageFetcher;
-    WebView textFetcher;
+    WebView textFetcher; FrameLayout frame;
     volatile String textFetchUrl = "";
     volatile boolean textLoaded = false;
     final java.util.Map<String, byte[]> capturedImages =
@@ -183,7 +183,7 @@ public class MainActivity extends Activity {
         modules.removeIf(m -> disabledModules.contains(m.id));
         if (!modules.isEmpty()) current = modules.get(0);
 
-        FrameLayout frame = new FrameLayout(this);
+        frame = new FrameLayout(this);
         backdrop = new ImageView(this);
         backdrop.setScaleType(ImageView.ScaleType.CENTER_CROP);
         backdrop.setAlpha(0.35f);
@@ -202,7 +202,7 @@ public class MainActivity extends Activity {
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
         titleBar = new TextView(this);
-        titleBar.setText("小果图站 v1.7.2");
+        titleBar.setText("小果图站 v1.7.8");
         titleBar.setTextColor(Color.WHITE); titleBar.setTextSize(20);
         titleBar.setTypeface(null, android.graphics.Typeface.BOLD);
         titleBar.setPadding(dp(16), dp(14), dp(8), dp(6));
@@ -607,6 +607,9 @@ public class MainActivity extends Activity {
                 deleteRecursive(new java.io.File(getCacheDir(), "images3"));
                 deleteRecursive(new java.io.File(getCacheDir(), "lists"));
                 deleteRecursive(new java.io.File(getCacheDir(), "thumbs"));
+                java.io.File[] dfs = getCacheDir().listFiles();
+                if (dfs != null) for (java.io.File f : dfs)
+                    if (f.getName().startsWith("detail")) f.delete();
                 cache.evictAll();
                 blurredCache.evictAll();
                 Toast.makeText(this, "缓存已清理", Toast.LENGTH_SHORT).show();
@@ -615,7 +618,7 @@ public class MainActivity extends Activity {
 
         col.addView(sectionTitle("关于"));
         TextView about = new TextView(this);
-        about.setText("小果图站 v1.7.2\n模块化图站浏览器");
+        about.setText("小果图站 v1.7.8\n模块化图站浏览器");
         about.setTextColor(Color.rgb(180, 180, 180)); about.setTextSize(14);
         col.addView(about);
 
@@ -964,7 +967,7 @@ public class MainActivity extends Activity {
         pool.execute(() -> {
             try {
                 java.io.File df = new java.io.File(getCacheDir(),
-                    "detail2_" + Integer.toHexString(
+                    "detail3_" + Integer.toHexString(
                         it.sourceId.hashCode()) + ".txt");
                 List<String> urls = new ArrayList<>();
                 List<ModuleEngine.Chapter> chs = new ArrayList<>();
@@ -1587,7 +1590,8 @@ public class MainActivity extends Activity {
                     String accept = req.getRequestHeaders() == null ? ""
                         : String.valueOf(req.getRequestHeaders().get("Accept"));
                     String low = u.toLowerCase();
-                    boolean skip = low.contains(".js") || low.contains(".css")
+                    boolean skip = low.contains("challenges.cloudflare.com")
+                        || low.contains(".js") || low.contains(".css")
                         || low.contains(".woff") || low.contains(".ttf")
                         || accept.contains("text/html");
                     if (req.isForMainFrame() || skip) return null;
@@ -1642,16 +1646,33 @@ public class MainActivity extends Activity {
         }, "PageBridge");
         textFetcher.setWebViewClient(new android.webkit.WebViewClient() {
             public void onPageFinished(WebView view, String url) {
+                String t = view.getTitle();
+                boolean challenge = t != null && (t.contains("稍候")
+                    || t.contains("moment") || t.contains("验证"));
+                view.setAlpha(challenge ? 1f : 0f);
+                view.setLayoutParams(new FrameLayout.LayoutParams(
+                    challenge ? ViewGroup.LayoutParams.MATCH_PARENT : 1,
+                    challenge ? ViewGroup.LayoutParams.MATCH_PARENT : 1));
+                if (challenge) view.bringToFront();
+                if (t != null && (t.contains("稍候")
+                        || t.contains("moment"))) return;
                 if (url != null && url.startsWith(textFetchUrl))
                     textLoaded = true;
             }
         });
+        textFetcher.setVisibility(View.GONE);
+        textFetcher.setAlpha(0f);
+        frame.addView(textFetcher, new FrameLayout.LayoutParams(1, 1));
     }
 
     synchronized String fetchTextViaWebView(String url) throws Exception {
         textFetchUrl = url; textLoaded = false;
-        ui.post(() -> textFetcher.loadUrl(url));
-        for (int i = 0; i < 75 && !textLoaded; i++) Thread.sleep(200);
+        ui.post(() -> {
+            textFetcher.setVisibility(View.VISIBLE);
+            textFetcher.loadUrl(url);
+        });
+        for (int i = 0; i < 450 && !textLoaded; i++) Thread.sleep(200);
+        ui.post(() -> textFetcher.setVisibility(View.GONE));
         if (!textLoaded) throw new Exception("page load timeout");
         Thread.sleep(1200);
         final String id = String.valueOf(System.nanoTime());
@@ -1666,7 +1687,7 @@ public class MainActivity extends Activity {
             throw new Exception("page extract timeout");
         String html = pageChunks.remove(id).toString();
         pageLatches.remove(id);
-        if (html.contains("Just a moment") || html.length() < 200)
+        if (html.contains("Just a moment") || html.contains("请稍候") || html.length() < 200)
             throw new Exception("page blocked");
         return html;
     }
@@ -1734,6 +1755,46 @@ public class MainActivity extends Activity {
         });
         for (int i = 0; i < 75 && !pageLoaded; i++) Thread.sleep(200);
         if (!pageLoaded) throw new Exception("image page load timeout");
+        // if a verification page rendered instead of the image,
+        // show it in front and wait for it to pass; never
+        // screenshot the verification page as if it were the image
+        for (int w = 0; w < 60; w++) {
+            final String[] ttl = new String[1];
+            java.util.concurrent.CountDownLatch tl =
+                new java.util.concurrent.CountDownLatch(1);
+            ui.post(() -> { ttl[0] = pageFetcher.getTitle(); tl.countDown(); });
+            tl.await(5, java.util.concurrent.TimeUnit.SECONDS);
+            String t = ttl[0] == null ? "" : ttl[0];
+            boolean challenge = t.contains("稍候") || t.contains("moment")
+                || t.contains("验证") || t.contains("Just a moment");
+            if (!challenge) break;
+            if (w == 0) ui.post(() -> {
+                pageFetcher.setAlpha(1f);
+                pageFetcher.setLayoutParams(new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT));
+                pageFetcher.bringToFront();
+            });
+            if (w == 59) {
+                ui.post(() -> {
+                    pageFetcher.setAlpha(0f);
+                    pageFetcher.setLayoutParams(
+                        new FrameLayout.LayoutParams(1, 1));
+                });
+                throw new Exception("验证未通过");
+            }
+            Thread.sleep(1000);
+        }
+        ui.post(() -> {
+            pageFetcher.setAlpha(0f);
+            pageFetcher.setLayoutParams(new FrameLayout.LayoutParams(1, 1));
+            pageFetcher.measure(
+                View.MeasureSpec.makeMeasureSpec(1080,
+                    View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(2400,
+                    View.MeasureSpec.EXACTLY));
+            pageFetcher.layout(0, 0, 1080, 2400);
+        });
         Thread.sleep(1500);
         final Bitmap[] shot = new Bitmap[1];
         java.util.concurrent.CountDownLatch latch =
