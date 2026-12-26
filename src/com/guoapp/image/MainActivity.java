@@ -194,7 +194,7 @@ public class MainActivity extends Activity {
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
         titleBar = new TextView(this);
-        titleBar.setText("小果图站 v1.5.3");
+        titleBar.setText("小果图站 v1.5.4");
         titleBar.setTextColor(Color.WHITE); titleBar.setTextSize(20);
         titleBar.setTypeface(null, android.graphics.Typeface.BOLD);
         titleBar.setPadding(dp(16), dp(14), dp(8), dp(6));
@@ -603,7 +603,7 @@ public class MainActivity extends Activity {
 
         col.addView(sectionTitle("关于"));
         TextView about = new TextView(this);
-        about.setText("小果图站 v1.5.3\n模块化图站浏览器");
+        about.setText("小果图站 v1.5.4\n模块化图站浏览器");
         about.setTextColor(Color.rgb(180, 180, 180)); about.setTextSize(14);
         col.addView(about);
 
@@ -1537,7 +1537,18 @@ public class MainActivity extends Activity {
         return head.contains("ftyp"); // avif/heic
     }
 
+    static final java.util.concurrent.Semaphore fetchGate =
+        new java.util.concurrent.Semaphore(2);
     byte[] fetchImageSmart(String url, String referer) throws Exception {
+        fetchGate.acquire();
+        try {
+            return fetchImageSmartInner(url, referer);
+        } catch (Exception e) {
+            Thread.sleep(2000);
+            return fetchImageSmartInner(url, referer);
+        } finally { fetchGate.release(); }
+    }
+    byte[] fetchImageSmartInner(String url, String referer) throws Exception {
         StringBuilder errs = new StringBuilder();
         try {
             byte[] d = fetchBytes(url, referer);
