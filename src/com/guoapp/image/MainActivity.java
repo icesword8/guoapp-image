@@ -71,14 +71,92 @@ public class MainActivity extends Activity {
     java.util.Set<String> disabledModules = new java.util.HashSet<>();
     boolean blurCovers = true;
 
-    // viewer (小果播放器式：全屏沉浸，上下滑切图)
+    // viewer (小果播放器式：全屏沉浸，左右/上下滑切图)
     FrameLayout viewer; ImageView viewerImg; TextView viewerTitle, viewerCount;
+    WebView viewerWeb;
+    final java.util.Set<String> webHosts =
+        java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    final java.util.List<WebView> fetchWebs = new ArrayList<>();
+    final java.util.Queue<String> fetchQueue =
+        new java.util.concurrent.ConcurrentLinkedQueue<>();
+    final java.util.Set<String> fetchBusy =
+        java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+    volatile int fetchDone = 0, fetchTotal = 0;
+    String albumDetailUrl = null;
+    volatile boolean detailFetchPending = false;
+
+    android.webkit.WebResourceResponse interceptCapture(
+            android.webkit.WebResourceRequest req, String refererPage) {
+        try {
+            String u = req.getUrl().toString();
+            String accept = req.getRequestHeaders() == null ? ""
+                : String.valueOf(req.getRequestHeaders().get("Accept"));
+            boolean looksImage = accept.contains("image")
+                || u.matches("(?i).*\\.(jpg|jpeg|png|webp|avif|gif)(\\?.*)?$");
+            if (req.isForMainFrame() || !looksImage) return null;
+            // only intercept same-site images; external ad images must
+            // load normally or the site shows a click-ad gate
+            String ih = new URL(u).getHost();
+            String rh = refererPage == null ? "" : new URL(refererPage).getHost();
+            java.util.function.Function<String, String> parent = h -> {
+                String[] parts = h.split("\\.");
+                return parts.length >= 2
+                    ? parts[parts.length - 2] + "." + parts[parts.length - 1]
+                    : h;
+            };
+            if (!parent.apply(ih).equals(parent.apply(rh))) return null;
+            HttpURLConnection conn =
+                (HttpURLConnection) new URL(u).openConnection();
+            conn.setRequestProperty("User-Agent",
+                "Mozilla/5.0 (Linux; Android 14; Redmi K60 Ultra) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+            String cookie = android.webkit.CookieManager.getInstance()
+                .getCookie(u);
+            if (cookie != null) conn.setRequestProperty("Cookie", cookie);
+            if (refererPage != null)
+                conn.setRequestProperty("Referer", refererPage);
+            conn.setConnectTimeout(8000); conn.setReadTimeout(20000);
+            if (conn.getResponseCode() < 200
+                    || conn.getResponseCode() >= 300) return null;
+            InputStream in = conn.getInputStream();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[16384]; int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            in.close();
+            byte[] data = out.toByteArray();
+            if (!isImageData(data)) return null;
+            capturedImages.put(u, data);
+            String mime = conn.getContentType();
+            if (mime == null || !mime.startsWith("image")) mime = "image/jpeg";
+            return new android.webkit.WebResourceResponse(
+                mime.split(";")[0], null,
+                new java.io.ByteArrayInputStream(data));
+        } catch (Exception e) { return null; }
+    }
+
+    String hostOf(String url) {
+        try { return new URL(url).getHost(); } catch (Exception e) { return ""; }
+    }
+
+    void markWebHost(String url) {
+        String h = hostOf(url);
+        if (h.isEmpty() || webHosts.contains(h)) return;
+        webHosts.add(h);
+        prefs.edit().putStringSet("web_hosts",
+            new java.util.HashSet<>(webHosts)).apply();
+    }
     List<ModuleEngine.Chapter> chapters = new ArrayList<>();
     List<String> viewerUrls = new ArrayList<>();
     int viewerIdx = 0; float touchY; String albumTitle = ""; String albumReferer = null;
 
     String lastError = "";
     WebView webFetcher; boolean webReady = false;
+    WebView pageFetcher;
+    final java.util.Map<String, byte[]> capturedImages =
+        new java.util.concurrent.ConcurrentHashMap<>();
+    final java.util.Map<String, StringBuilder> pageChunks = new java.util.concurrent.ConcurrentHashMap<>();
+    final java.util.Map<String, java.util.concurrent.CountDownLatch> pageLatches = new java.util.concurrent.ConcurrentHashMap<>();
+    volatile String pageFetchUrl = "";
+    volatile boolean pageLoaded = false;
     final java.util.Map<String, java.util.concurrent.CountDownLatch> webLatches = new java.util.concurrent.ConcurrentHashMap<>();
     final java.util.Map<String, byte[]> webResults = new java.util.concurrent.ConcurrentHashMap<>();
     final java.util.Map<String, StringBuilder> webChunks = new java.util.concurrent.ConcurrentHashMap<>();
@@ -91,6 +169,8 @@ public class MainActivity extends Activity {
         disabledModules = new java.util.HashSet<>(
             prefs.getStringSet("disabled_modules", new java.util.HashSet<>()));
         blurCovers = prefs.getBoolean("blur_covers", true);
+        webHosts.addAll(prefs.getStringSet("web_hosts",
+            new java.util.HashSet<>()));
         modules = engine.listModules();
         modules.removeIf(m -> disabledModules.contains(m.id));
         if (!modules.isEmpty()) current = modules.get(0);
@@ -114,7 +194,7 @@ public class MainActivity extends Activity {
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
         titleBar = new TextView(this);
-        titleBar.setText("小果图站 v1.3.4");
+        titleBar.setText("小果图站 v1.5.3");
         titleBar.setTextColor(Color.WHITE); titleBar.setTextSize(20);
         titleBar.setTypeface(null, android.graphics.Typeface.BOLD);
         titleBar.setPadding(dp(16), dp(14), dp(8), dp(6));
@@ -223,6 +303,8 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1));
         setContentView(frame);
         initWebFetcher();
+        initPageFetcher();
+        ModuleEngine.webTextFetcher = url -> fetchTextViaWebView(url);
         buildViewer();
         refreshModules();
         selectModule(current);
@@ -291,8 +373,7 @@ public class MainActivity extends Activity {
                 if (f != null && f.exists() && f.length() > 0)
                     data = java.nio.file.Files.readAllBytes(f.toPath());
                 else {
-                    try { data = fetchBytes(it.cover, it.referer); }
-                    catch (Exception e) { data = fetchViaWebView(it.cover); }
+                    data = fetchImageSmart(it.cover, it.referer);
                 }
                 Bitmap bmp = decode(data);
                 if (bmp == null) return;
@@ -505,13 +586,13 @@ public class MainActivity extends Activity {
         col.addView(importBtn);
 
         col.addView(sectionTitle("存储"));
-        long cacheBytes = dirSize(new java.io.File(getCacheDir(), "images2"))
+        long cacheBytes = dirSize(new java.io.File(getCacheDir(), "images3"))
             + dirSize(new java.io.File(getCacheDir(), "lists"))
             + dirSize(new java.io.File(getCacheDir(), "thumbs"));
         col.addView(actionRow("清理缓存（图片+列表）",
             String.format(java.util.Locale.CHINA, "当前 %.1f MB", cacheBytes / 1048576.0),
             () -> {
-                deleteRecursive(new java.io.File(getCacheDir(), "images2"));
+                deleteRecursive(new java.io.File(getCacheDir(), "images3"));
                 deleteRecursive(new java.io.File(getCacheDir(), "lists"));
                 deleteRecursive(new java.io.File(getCacheDir(), "thumbs"));
                 cache.evictAll();
@@ -522,7 +603,7 @@ public class MainActivity extends Activity {
 
         col.addView(sectionTitle("关于"));
         TextView about = new TextView(this);
-        about.setText("小果图站 v1.3.4\n模块化图站浏览器");
+        about.setText("小果图站 v1.5.3\n模块化图站浏览器");
         about.setTextColor(Color.rgb(180, 180, 180)); about.setTextSize(14);
         col.addView(about);
 
@@ -772,6 +853,8 @@ public class MainActivity extends Activity {
     void openAlbum(ModuleEngine.Item it) {
         topSpinner.setVisibility(View.VISIBLE);
         albumTitle = it.title; albumReferer = it.referer;
+        albumDetailUrl = it.sourceId != null && it.sourceId.startsWith("http")
+            ? it.sourceId : null;
         pool.execute(() -> {
             try {
                 List<ModuleEngine.Chapter> chs = engine.detail(current, it.sourceId);
@@ -803,6 +886,62 @@ public class MainActivity extends Activity {
         viewerImg = new ImageView(this);
         viewerImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
         viewer.addView(viewerImg, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        viewerWeb = new WebView(this);
+        viewerWeb.getSettings().setJavaScriptEnabled(true);
+        viewerWeb.getSettings().setDomStorageEnabled(true);
+        viewerWeb.getSettings().setLoadWithOverviewMode(true);
+        viewerWeb.getSettings().setUseWideViewPort(true);
+        viewerWeb.getSettings().setBuiltInZoomControls(true);
+        viewerWeb.getSettings().setDisplayZoomControls(false);
+        viewerWeb.getSettings().setUserAgentString(
+            "Mozilla/5.0 (Linux; Android 14; Redmi K60 Ultra) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+        viewerWeb.setVisibility(View.GONE);
+        viewerWeb.setWebViewClient(new android.webkit.WebViewClient() {
+            String lastErrorUrl = "";
+            public boolean shouldOverrideUrlLoading(WebView view,
+                    android.webkit.WebResourceRequest req) {
+                String u = req.getUrl().toString();
+                return !u.contains("photoShow");
+            }
+            public void onReceivedError(WebView view,
+                    android.webkit.WebResourceRequest req,
+                    android.webkit.WebResourceError err) {
+                if (req.isForMainFrame()) {
+                    String u = req.getUrl().toString();
+                    if (!u.equals(lastErrorUrl)) {
+                        lastErrorUrl = u;
+                        view.postDelayed(() -> view.loadUrl(u), 2500);
+                    }
+                }
+            }
+            public void onPageFinished(WebView view, String url) {
+                view.postDelayed(() -> {
+                    try {
+                        if (viewerIdx < 0 || viewerIdx >= viewerUrls.size())
+                            return;
+                        String cur = viewerUrls.get(viewerIdx);
+                        if (!cur.equals(url)) return;
+                        int w = view.getWidth(), h = view.getHeight();
+                        if (w <= 0 || h <= 0) return;
+                        Bitmap bmp = Bitmap.createBitmap(
+                            w, h, Bitmap.Config.ARGB_8888);
+                        android.graphics.Canvas canvas =
+                            new android.graphics.Canvas(bmp);
+                        view.draw(canvas);
+                        java.io.File f = cacheFile(cur);
+                        if (f != null) {
+                            java.io.FileOutputStream out =
+                                new java.io.FileOutputStream(f);
+                            bmp.compress(Bitmap.CompressFormat.JPEG, 92, out);
+                            out.close();
+                        }
+                        cache.put(cur, bmp);
+                    } catch (Exception ignored) {}
+                }, 1800);
+            }
+        });
+        viewer.addView(viewerWeb, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         LinearLayout topBar = new LinearLayout(this);
@@ -838,34 +977,243 @@ public class MainActivity extends Activity {
         viewer.addView(bottom, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
-        viewer.setOnTouchListener((v, e) -> {
-            if (e.getAction() == MotionEvent.ACTION_DOWN) touchY = e.getY();
-            if (e.getAction() == MotionEvent.ACTION_UP) {
-                float dy = e.getY() - touchY;
-                if (dy < -70) step(1);
-                else if (dy > 70) step(-1);
+        View.OnTouchListener swipe = new View.OnTouchListener() {
+            float downX, downY;
+            public boolean onTouch(View v, MotionEvent e) {
+                if (e.getAction() == MotionEvent.ACTION_DOWN) {
+                    downX = e.getX(); downY = e.getY();
+                }
+                if (e.getAction() == MotionEvent.ACTION_UP) {
+                    float dx = e.getX() - downX;
+                    float dy = e.getY() - downY;
+                    if (Math.abs(dx) > 70 && Math.abs(dx) > Math.abs(dy)) {
+                        step(dx < 0 ? 1 : -1);
+                        return true;
+                    }
+                    if (Math.abs(dy) > 70 && Math.abs(dy) > Math.abs(dx)) {
+                        step(dy < 0 ? 1 : -1);
+                        return true;
+                    }
+                }
+                return v != viewerWeb;
             }
-            return true;
-        });
+        };
+        viewer.setOnTouchListener(swipe);
+        viewerImg.setOnTouchListener(swipe);
+        viewerWeb.setOnTouchListener(swipe);
         ((ViewGroup) getWindow().getDecorView()).addView(viewer,
             new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
+    long lastStepAt = 0;
     void step(int d) {
+        long now = System.currentTimeMillis();
+        if (now - lastStepAt < 350) return;
+        lastStepAt = now;
         int n = viewerIdx + d;
         if (n < 0 || n >= viewerUrls.size()) return;
         viewerIdx = n;
         showViewer();
     }
 
+    void fetchWholeAlbumWeb() {
+        if (albumDetailUrl != null && !detailFetchPending) {
+            detailFetchPending = true;
+            capturedImages.clear();
+            ui.post(() -> {
+                ensureFetchWebs();
+                if (!fetchWebs.isEmpty())
+                    fetchWebs.get(0).loadUrl(albumDetailUrl);
+            });
+            return;
+        }
+        fetchQueue.clear();
+        for (String u : viewerUrls) {
+            java.io.File f = cacheFile(u);
+            if (f == null || !f.exists() || f.length() == 0)
+                fetchQueue.add(u);
+        }
+        fetchTotal = viewerUrls.size();
+        fetchDone = fetchTotal - fetchQueue.size();
+        if (fetchQueue.isEmpty()) return;
+        ui.post(() -> {
+            ensureFetchWebs();
+            for (WebView w : fetchWebs) pumpFetchWeb(w);
+        });
+    }
+
+    void ensureFetchWebs() {
+        if (!fetchWebs.isEmpty() || viewer == null) return;
+        for (int i = 0; i < 2; i++) {
+            WebView w = new WebView(this);
+            w.getSettings().setJavaScriptEnabled(true);
+            w.getSettings().setDomStorageEnabled(true);
+            w.getSettings().setLoadWithOverviewMode(true);
+            w.getSettings().setUseWideViewPort(true);
+            w.getSettings().setUserAgentString(
+                "Mozilla/5.0 (Linux; Android 14; Redmi K60 Ultra) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+            w.setVisibility(View.INVISIBLE);
+            w.setWebViewClient(new android.webkit.WebViewClient() {
+                final java.util.Set<String> retried = new java.util.HashSet<>();
+                public android.webkit.WebResourceResponse shouldInterceptRequest(
+                        WebView view, android.webkit.WebResourceRequest req) {
+                    return interceptCapture(req, albumDetailUrl);
+                }
+                public void onPageFinished(WebView view, String url) {
+                    if (detailFetchPending && url.equals(albumDetailUrl)) {
+                        view.postDelayed(() -> view.evaluateJavascript(
+                            "(function(){var out=[];"
+                            + "document.querySelectorAll('img').forEach("
+                            + "function(im){if(im.naturalWidth>200)"
+                            + "out.push(im.currentSrc||im.src);});"
+                            + "return JSON.stringify(out);})()",
+                            v -> {
+                                detailFetchPending = false;
+                                try {
+                                    org.json.JSONArray arr =
+                                        new org.json.JSONArray(
+                                            String.valueOf(v));
+                                    int idx = 0;
+                                    for (int i = 0; i < arr.length()
+                                            && idx < viewerUrls.size(); i++) {
+                                        byte[] d = capturedImages.get(
+                                            arr.getString(i));
+                                        if (d == null || d.length < 30000)
+                                            continue;
+                                        String target = viewerUrls.get(idx++);
+                                        java.io.File f = cacheFile(target);
+                                        if (f != null && !f.exists())
+                                            java.nio.file.Files.write(
+                                                f.toPath(), d);
+                                        cache.put(target, decode(d));
+                                    }
+                                } catch (Exception ignored) {}
+                                fetchWholeAlbumWeb();
+                            }), 2500);
+                        return;
+                    }
+                    view.postDelayed(() -> {
+                        view.evaluateJavascript(
+                            "(function(){var n=0;document.querySelectorAll('img')"
+                            + ".forEach(function(im){if(im.naturalWidth>200)n++;});"
+                            + "return n;})()",
+                            v -> {
+                                int n = 0;
+                                try { n = Integer.parseInt(
+                                    String.valueOf(v).trim()); }
+                                catch (Exception ignored) {}
+                                if (n == 0 && !retried.contains(url)) {
+                                    retried.add(url);
+                                    view.postDelayed(
+                                        () -> view.loadUrl(url), 2000);
+                                    return;
+                                }
+                                if (n > 0) captureWebToCache(view, url);
+                                fetchBusy.remove(url);
+                                fetchDone++;
+                                ui.post(() -> {
+                                    if (viewer.getVisibility()
+                                            == View.VISIBLE)
+                                        viewerCount.setText(
+                                            (viewerIdx + 1) + " / "
+                                            + viewerUrls.size()
+                                            + "  · 后台取图 " + fetchDone
+                                            + "/" + fetchTotal);
+                                });
+                                pumpFetchWeb(view);
+                            });
+                    }, 1600);
+                }
+            });
+            viewer.addView(w, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT));
+            fetchWebs.add(w);
+        }
+    }
+
+    void pumpFetchWeb(WebView w) {
+        String u = fetchQueue.poll();
+        if (u == null) return;
+        fetchBusy.add(u);
+        w.loadUrl(u);
+    }
+
+    void captureWebToCache(WebView view, String url) {
+        try {
+            int w = view.getWidth(), h = view.getHeight();
+            if (w <= 0 || h <= 0) return;
+            Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            view.draw(new android.graphics.Canvas(bmp));
+            java.io.File f = cacheFile(url);
+            if (f != null) {
+                java.io.FileOutputStream out = new java.io.FileOutputStream(f);
+                bmp.compress(Bitmap.CompressFormat.JPEG, 92, out);
+                out.close();
+            }
+            cache.put(url, bmp);
+        } catch (Exception ignored) {}
+    }
+
+    void preloadNeighbor(int idx) {
+        if (idx < 0 || idx >= viewerUrls.size()) return;
+        String u = viewerUrls.get(idx);
+        if (webHosts.contains(hostOf(u))) return;
+        java.io.File f = cacheFile(u);
+        if (f != null && f.exists() && f.length() > 0) return;
+        pool.execute(() -> {
+            try {
+                byte[] d = fetchImageSmart(u, albumReferer);
+                if (f != null) java.nio.file.Files.write(f.toPath(), d);
+            } catch (Exception ignored) {}
+        });
+    }
+
     void showViewer() {
         viewerTitle.setText(albumTitle);
         viewerCount.setText((viewerIdx + 1) + " / " + viewerUrls.size()
-            + "  · 上下滑切图");
+            + "  · 左右/上下滑切图");
         String url = viewerUrls.get(viewerIdx);
         viewerImg.setTag(url); viewerImg.setImageBitmap(null);
+        java.io.File cf = cacheFile(url);
+        boolean cached = cf != null && cf.exists() && cf.length() > 0;
+        if (!cached && webHosts.contains(hostOf(url))) {
+            fetchWholeAlbumWeb();
+            // wait for background fetch instead of hammering the site
+            viewerCount.setText((viewerIdx + 1) + " / " + viewerUrls.size()
+                + "  · 取图中…");
+            if (viewerWeb != null) viewerWeb.setVisibility(View.GONE);
+            final String waitUrl = url;
+            final int waitIdx = viewerIdx;
+            pool.execute(() -> {
+                for (int i = 0; i < 60; i++) {
+                    java.io.File f = cacheFile(waitUrl);
+                    if (f != null && f.exists() && f.length() > 0) {
+                        ui.post(() -> {
+                            if (viewerIdx == waitIdx) showViewer();
+                        });
+                        return;
+                    }
+                    try { Thread.sleep(500); } catch (Exception e) { return; }
+                }
+                ui.post(() -> {
+                    if (viewerIdx != waitIdx) return;
+                    viewerCount.setText((viewerIdx + 1) + " / "
+                        + viewerUrls.size() + "  · 网页模式显示");
+                    if (viewerWeb != null) {
+                        viewerWeb.setVisibility(View.VISIBLE);
+                        viewerWeb.loadUrl(waitUrl);
+                    }
+                });
+            });
+            return;
+        }
+        viewerCount.setText(viewerCount.getText() + "  取图中…");
+        if (viewerWeb != null) viewerWeb.setVisibility(View.GONE);
         loadBitmap(url, viewerImg, albumReferer);
+        preloadNeighbor(viewerIdx + 1);
+        preloadNeighbor(viewerIdx - 1);
     }
 
     public void onBackPressed() {
@@ -884,7 +1232,10 @@ public class MainActivity extends Activity {
             int ok = 0;
             for (int i = from; i <= to; i++) {
                 try {
-                    byte[] data = fetchBytes(viewerUrls.get(i), albumReferer);
+                    java.io.File cf = cacheFile(viewerUrls.get(i));
+                    byte[] data = (cf != null && cf.exists() && cf.length() > 0)
+                        ? java.nio.file.Files.readAllBytes(cf.toPath())
+                        : fetchImageSmart(viewerUrls.get(i), albumReferer);
                     String name = sanitize(albumTitle) + "_" + (i + 1) + extOf(viewerUrls.get(i));
                     saveToGallery(name, data);
                     ok++;
@@ -929,7 +1280,7 @@ public class MainActivity extends Activity {
             conn.setRequestProperty("Sec-Fetch-Mode", "no-cors");
             conn.setRequestProperty("Sec-Fetch-Site", "same-site");
             if (ref != null) conn.setRequestProperty("Referer", ref);
-            conn.setConnectTimeout(20000); conn.setReadTimeout(60000);
+            conn.setConnectTimeout(8000); conn.setReadTimeout(20000);
             conn.setInstanceFollowRedirects(true);
             lastStatus = conn.getResponseCode();
             if (lastStatus >= 200 && lastStatus < 300) {
@@ -1000,11 +1351,17 @@ public class MainActivity extends Activity {
 
     java.io.File cacheFile(String url) {
         try {
+            // photoShow tokens rotate every visit; key album images by
+            // album + index so cached images survive re-entry
+            String key = url;
+            int vi = viewerUrls.indexOf(url);
+            if (vi >= 0 && albumDetailUrl != null)
+                key = albumDetailUrl + "#" + vi;
             java.security.MessageDigest md = java.security.MessageDigest.getInstance("MD5");
-            byte[] d = md.digest(url.getBytes("UTF-8"));
+            byte[] d = md.digest(key.getBytes("UTF-8"));
             StringBuilder sb = new StringBuilder();
             for (byte b : d) sb.append(String.format("%02x", b));
-            java.io.File dir = new java.io.File(getCacheDir(), "images2");
+            java.io.File dir = new java.io.File(getCacheDir(), "images3");
             dir.mkdirs();
             return new java.io.File(dir, sb.toString());
         } catch (Exception e) { return null; }
@@ -1080,6 +1437,180 @@ public class MainActivity extends Activity {
         webFetcher.loadUrl("https://coserslove.com/");
     }
 
+    void initPageFetcher() {
+        pageFetcher = new WebView(this);
+        pageFetcher.getSettings().setJavaScriptEnabled(true);
+        pageFetcher.getSettings().setDomStorageEnabled(true);
+        pageFetcher.getSettings().setUserAgentString(
+            "Mozilla/5.0 (Linux; Android 14; Redmi K60 Ultra) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+        pageFetcher.addJavascriptInterface(new Object() {
+            @JavascriptInterface
+            public void chunk(String id, String part) {
+                StringBuilder sb = pageChunks.get(id);
+                if (sb != null) sb.append(part);
+            }
+            @JavascriptInterface
+            public void done(String id) {
+                java.util.concurrent.CountDownLatch l = pageLatches.get(id);
+                if (l != null) l.countDown();
+            }
+        }, "PageBridge");
+        pageFetcher.setWebViewClient(new android.webkit.WebViewClient() {
+            public void onPageFinished(WebView view, String url) {
+                if (url != null && url.startsWith(pageFetchUrl)) pageLoaded = true;
+            }
+            public android.webkit.WebResourceResponse shouldInterceptRequest(
+                    WebView view, android.webkit.WebResourceRequest req) {
+                try {
+                    String u = req.getUrl().toString();
+                    String accept = req.getRequestHeaders() == null ? ""
+                        : String.valueOf(req.getRequestHeaders().get("Accept"));
+                    String low = u.toLowerCase();
+                    boolean skip = low.contains(".js") || low.contains(".css")
+                        || low.contains(".woff") || low.contains(".ttf")
+                        || accept.contains("text/html");
+                    if (req.isForMainFrame() || skip) return null;
+                    HttpURLConnection conn =
+                        (HttpURLConnection) new URL(u).openConnection();
+                    conn.setRequestProperty("User-Agent",
+                        "Mozilla/5.0 (Linux; Android 14; Redmi K60 Ultra) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36");
+                    String cookie = android.webkit.CookieManager.getInstance()
+                        .getCookie(u);
+                    if (cookie != null) conn.setRequestProperty("Cookie", cookie);
+                    if (pageFetchUrl != null)
+                        conn.setRequestProperty("Referer", pageFetchUrl);
+                    conn.setConnectTimeout(8000); conn.setReadTimeout(20000);
+                    if (conn.getResponseCode() < 200
+                            || conn.getResponseCode() >= 300) return null;
+                    InputStream in = conn.getInputStream();
+                    ByteArrayOutputStream out = new ByteArrayOutputStream();
+                    byte[] buf = new byte[16384]; int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    in.close();
+                    byte[] data = out.toByteArray();
+                    if (!isImageData(data)) return null;
+                    capturedImages.put(u, data);
+                    String mime = conn.getContentType();
+                    if (mime == null || !mime.startsWith("image"))
+                        mime = "image/jpeg";
+                    return new android.webkit.WebResourceResponse(
+                        mime.split(";")[0], null,
+                        new java.io.ByteArrayInputStream(data));
+                } catch (Exception e) { return null; }
+            }
+        });
+    }
+
+    synchronized String fetchTextViaWebView(String url) throws Exception {
+        pageFetchUrl = url; pageLoaded = false;
+        ui.post(() -> pageFetcher.loadUrl(url));
+        for (int i = 0; i < 75 && !pageLoaded; i++) Thread.sleep(200);
+        if (!pageLoaded) throw new Exception("page load timeout");
+        Thread.sleep(1200);
+        final String id = String.valueOf(System.nanoTime());
+        pageChunks.put(id, new StringBuilder());
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        pageLatches.put(id, latch);
+        final String js = "(function(){var h=document.documentElement.outerHTML;"
+            + "for(var j=0;j<h.length;j+=50000){PageBridge.chunk('" + id + "',h.slice(j,j+50000));}"
+            + "PageBridge.done('" + id + "');})()";
+        ui.post(() -> pageFetcher.evaluateJavascript(js, null));
+        if (!latch.await(20, java.util.concurrent.TimeUnit.SECONDS))
+            throw new Exception("page extract timeout");
+        String html = pageChunks.remove(id).toString();
+        pageLatches.remove(id);
+        if (html.contains("Just a moment") || html.length() < 200)
+            throw new Exception("page blocked");
+        return html;
+    }
+
+    static boolean isImageData(byte[] d) {
+        if (d == null || d.length < 12) return false;
+        if ((d[0] & 0xFF) == 0xFF && (d[1] & 0xFF) == 0xD8) return true; // jpeg
+        if ((d[0] & 0xFF) == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G')
+            return true; // png
+        if (d[0] == 'G' && d[1] == 'I' && d[2] == 'F') return true; // gif
+        if (d[0] == 'R' && d[1] == 'I' && d[2] == 'F' && d[3] == 'F'
+                && d[8] == 'W' && d[9] == 'E' && d[10] == 'B' && d[11] == 'P')
+            return true; // webp
+        String head = new String(d, 4, 8, java.nio.charset.StandardCharsets.US_ASCII);
+        return head.contains("ftyp"); // avif/heic
+    }
+
+    byte[] fetchImageSmart(String url, String referer) throws Exception {
+        StringBuilder errs = new StringBuilder();
+        try {
+            byte[] d = fetchBytes(url, referer);
+            if (isImageData(d)) return d;
+            errs.append("直连非图片(").append(d.length).append("B) ");
+        } catch (Exception e1) { errs.append("直连:").append(e1.getMessage()).append(' '); }
+        try {
+            byte[] d = fetchViaWebView(url);
+            if (isImageData(d)) return d;
+            errs.append("引擎非图片(").append(d.length).append("B) ");
+        } catch (Exception e2) { errs.append("引擎:").append(e2.getMessage()).append(' '); }
+        try {
+            byte[] d = fetchImageViaPage(url, referer);
+            if (isImageData(d)) return d;
+            errs.append("同源非图片(").append(d.length).append("B)");
+        } catch (Exception e3) { errs.append("同源:").append(e3.getMessage()); }
+        throw new Exception(errs.toString());
+    }
+
+    // last resort: open the image page itself in the browser engine,
+    // let its own scripts render/decrypt, then read the biggest img
+    synchronized byte[] fetchImageViaPage(String url, String referer) throws Exception {
+        capturedImages.clear();
+        pageFetchUrl = url; pageLoaded = false;
+        ui.post(() -> pageFetcher.loadUrl(url));
+        for (int i = 0; i < 40 && !pageLoaded; i++) Thread.sleep(200);
+        if (!pageLoaded) throw new Exception("image page load timeout");
+        byte[] bestCap = null;
+        for (int i = 0; i < 15; i++) {
+            Thread.sleep(200);
+            for (byte[] d : capturedImages.values())
+                if (bestCap == null || d.length > bestCap.length) bestCap = d;
+            if (bestCap != null && bestCap.length > 20000) return bestCap;
+        }
+        final String id = String.valueOf(System.nanoTime());
+        pageChunks.put(id, new StringBuilder());
+        java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        pageLatches.put(id, latch);
+        final String js = "(async function(){"
+            + "function sendB64(b64){for(var j=0;j<b64.length;j+=100000){PageBridge.chunk('"
+            + id + "',b64.slice(j,j+100000));}}"
+            + "function send(buf){var bytes=new Uint8Array(buf);var bin='';"
+            + "for(var i=0;i<bytes.length;i+=32768){bin+=String.fromCharCode.apply(null,bytes.subarray(i,i+32768));}"
+            + "sendB64(btoa(bin));}"
+            + "try{"
+            + "var imgs=[].slice.call(document.querySelectorAll('img'))"
+            + ".filter(function(im){return im.naturalWidth>200;})"
+            + ".sort(function(a,b){return b.naturalWidth*b.naturalHeight-a.naturalWidth*a.naturalHeight;});"
+            + "if(!imgs.length)throw new Error('no rendered img, total='"
+            + "+document.querySelectorAll('img').length+' title='+document.title);"
+            + "var img=imgs[0];"
+            + "try{var c=document.createElement('canvas');"
+            + "c.width=img.naturalWidth;c.height=img.naturalHeight;"
+            + "c.getContext('2d').drawImage(img,0,0);"
+            + "sendB64(c.toDataURL('image/jpeg',0.92).split(',')[1]);}"
+            + "catch(e1){throw new Error('canvas:'+e1.message+' src='+(img.currentSrc||img.src).slice(0,120));}"
+            + "var ct=r.headers.get('content-type')||'';"
+            + "if(ct.indexOf('image')!==0)throw new Error('img fetch ct='+ct+' src='+(img.currentSrc||img.src));"
+            + "send(await r.arrayBuffer());}"
+            + "}catch(e){PageBridge.chunk('" + id + "','ERR:'+e.message);}"
+            + "PageBridge.done('" + id + "');})()";
+        ui.post(() -> pageFetcher.evaluateJavascript(js, null));
+        if (!latch.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            throw new Exception("image extract timeout");
+        String b64 = pageChunks.remove(id).toString();
+        pageLatches.remove(id);
+        if (b64.startsWith("ERR:"))
+            throw new Exception(b64.substring(4)
+                + " captured=" + capturedImages.size());
+        if (b64.isEmpty()) throw new Exception("image fetch empty");
+        return android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
+    }
+
     byte[] fetchViaWebView(String url) throws Exception {
         for (int i = 0; i < 50 && !webReady; i++) Thread.sleep(200);
         if (!webReady) throw new Exception("webview not ready");
@@ -1096,7 +1627,7 @@ public class MainActivity extends Activity {
             + "Bridge.done('" + id + "',true);})"
             + ".catch(e=>Bridge.done('" + id + "',false));";
         ui.post(() -> webFetcher.evaluateJavascript(js, null));
-        if (!latch.await(30, java.util.concurrent.TimeUnit.SECONDS))
+        if (!latch.await(6, java.util.concurrent.TimeUnit.SECONDS))
             throw new Exception("webview fetch timeout");
         byte[] data = webResults.remove(id);
         webChunks.remove(id); webLatches.remove(id);
@@ -1163,9 +1694,10 @@ public class MainActivity extends Activity {
                 byte[] data = null;
                 if (f != null && f.exists() && f.length() > 0) {
                     data = java.nio.file.Files.readAllBytes(f.toPath());
-                } else {
-                    try { data = fetchBytes(url, referer); }
-                    catch (Exception e) { data = fetchViaWebView(url); }
+                    if (!isImageData(data)) { f.delete(); data = null; }
+                }
+                if (data == null) {
+                    data = fetchImageSmart(url, referer);
                     if (f != null) {
                         try { java.nio.file.Files.write(f.toPath(), data); }
                         catch (Exception ignored) {}
@@ -1174,6 +1706,16 @@ public class MainActivity extends Activity {
                 Object tag1 = img.getTag();
                 boolean isCover1 = tag1 != null && tag1.toString().contains("|cover|");
                 Bitmap bmp = isCover1 ? decodeThumb(url, data) : decode(data);
+                if (!isCover1) {
+                    final int len = data == null ? 0 : data.length;
+                    final String msg = bmp == null
+                        ? "解码失败 " + len + "B"
+                        : "已取图 " + len + "B " + bmp.getWidth()
+                            + "x" + bmp.getHeight();
+                    ui.post(() -> viewerCount.setText(
+                        (viewerIdx + 1) + " / " + viewerUrls.size()
+                            + "  · " + msg));
+                }
                 if (bmp != null) {
                     cache.put(url, bmp);
                     ui.post(() -> {
@@ -1184,7 +1726,22 @@ public class MainActivity extends Activity {
                         }
                     });
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                Object tag = img.getTag();
+                boolean isCover = tag != null && tag.toString().contains("|cover|");
+                if (!isCover) {
+                    markWebHost(url);
+                    ui.post(() -> {
+                        viewerCount.setText((viewerIdx + 1) + " / "
+                            + viewerUrls.size() + "  · 网页模式显示");
+                        if (viewerWeb != null) {
+                            viewerWeb.setVisibility(View.VISIBLE);
+                            viewerWeb.loadUrl(url);
+                        }
+                        fetchWholeAlbumWeb();
+                    });
+                }
+            }
         });
     }
 }

@@ -48,6 +48,9 @@ public class ModuleEngine {
         public JSONObject raw;
     }
 
+    public interface WebTextFetcher { String fetch(String url) throws Exception; }
+    public static WebTextFetcher webTextFetcher;
+
     private final Context ctx;
     private static final Map<String, String> cache = new HashMap<>();
     private final Map<String, Scriptable> scopes = new HashMap<>();
@@ -354,16 +357,38 @@ public class ModuleEngine {
                 o.write(body.getBytes(StandardCharsets.UTF_8));
                 o.close();
             }
-            int status = conn.getResponseCode();
-            InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
-            String respBody = in == null ? "" : readStream(in);
+            int status; String respBody; String finalUrl = url;
+            try {
+                status = conn.getResponseCode();
+                InputStream in = status >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                respBody = in == null ? "" : readStream(in);
+                finalUrl = conn.getURL().toString();
+            } catch (Exception e) {
+                status = -1; respBody = "";
+                if (webTextFetcher == null || !"GET".equals(method)) throw e;
+            }
+            // Cloudflare/TLS-fingerprint blocks: retry through browser engine
+            if ("GET".equals(method) && webTextFetcher != null
+                    && (status >= 400 || status < 0
+                        || respBody.contains("Just a moment")
+                        || respBody.contains("Attention Required"))) {
+                try {
+                    String html = webTextFetcher.fetch(url);
+                    if (html != null && html.length() > 200) {
+                        status = 200; respBody = html; finalUrl = url;
+                    }
+                } catch (Exception ignored) {}
+            }
             org.mozilla.javascript.Context cx = org.mozilla.javascript.Context.getCurrentContext();
             NativeObject res = new NativeObject();
             res.put("status", res, status);
             res.put("body", res, respBody);
-            res.put("url", res, conn.getURL().toString());
+            res.put("url", res, finalUrl);
             NativeObject hdrs = new NativeObject();
-            for (Map.Entry<String, List<String>> e : conn.getHeaderFields().entrySet()) {
+            Map<String, List<String>> hf;
+            try { hf = conn.getHeaderFields(); }
+            catch (Exception e) { hf = new HashMap<>(); }
+            for (Map.Entry<String, List<String>> e : hf.entrySet()) {
                 if (e.getKey() != null && !e.getValue().isEmpty())
                     hdrs.put(e.getKey().toLowerCase(), hdrs, e.getValue().get(0));
             }
