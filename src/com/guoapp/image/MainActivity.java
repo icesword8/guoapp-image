@@ -202,7 +202,7 @@ public class MainActivity extends Activity {
         top.setOrientation(LinearLayout.HORIZONTAL);
         top.setGravity(Gravity.CENTER_VERTICAL);
         titleBar = new TextView(this);
-        titleBar.setText("小果图站 v1.7.8");
+        titleBar.setText("小果图站 v1.8.1");
         titleBar.setTextColor(Color.WHITE); titleBar.setTextSize(20);
         titleBar.setTypeface(null, android.graphics.Typeface.BOLD);
         titleBar.setPadding(dp(16), dp(14), dp(8), dp(6));
@@ -618,7 +618,7 @@ public class MainActivity extends Activity {
 
         col.addView(sectionTitle("关于"));
         TextView about = new TextView(this);
-        about.setText("小果图站 v1.7.8\n模块化图站浏览器");
+        about.setText("小果图站 v1.8.1\n模块化图站浏览器");
         about.setTextColor(Color.rgb(180, 180, 180)); about.setTextSize(14);
         col.addView(about);
 
@@ -1086,18 +1086,17 @@ public class MainActivity extends Activity {
         bottom.setGravity(Gravity.CENTER);
         bottom.setBackgroundColor(Color.argb(150, 0, 0, 0));
         bottom.setPadding(dp(8), dp(8), dp(8), dp(12));
-        Button prev = chip("上一张");
-        prev.setOnClickListener(v -> step(-1));
         Button dlOne = chip("下载本张");
         dlOne.setOnClickListener(v -> download(viewerIdx, viewerIdx));
         Button dlAll = chip("下载全部");
         dlAll.setOnClickListener(v -> download(0, viewerUrls.size() - 1));
-        Button next = chip("下一张");
-        next.setOnClickListener(v -> step(1));
+        Button pdf = chip("导出PDF");
+        pdf.setOnClickListener(v -> exportPdf());
         Button close = chip("关闭");
         close.setOnClickListener(v -> viewer.setVisibility(View.GONE));
-        bottom.addView(prev); bottom.addView(dlOne); bottom.addView(dlAll);
-        bottom.addView(next); bottom.addView(close);
+        bottom.addView(dlOne); bottom.addView(dlAll);
+        bottom.addView(pdf);
+        bottom.addView(close);
         viewer.addView(bottom, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
@@ -1369,6 +1368,66 @@ public class MainActivity extends Activity {
             ui.post(() -> Toast.makeText(this,
                 "下载完成 " + done + " 张，已存相册 Pictures/小果图站",
                 Toast.LENGTH_LONG).show());
+        });
+    }
+
+    void exportPdf() {
+        if (viewerUrls.isEmpty()) return;
+        Toast.makeText(this, "开始导出 PDF " + viewerUrls.size() + " 张…",
+            Toast.LENGTH_SHORT).show();
+        pool.execute(() -> {
+            int ok = 0;
+            try {
+                android.graphics.pdf.PdfDocument doc =
+                    new android.graphics.pdf.PdfDocument();
+                for (int i = 0; i < viewerUrls.size(); i++) {
+                    try {
+                        java.io.File cf = cacheFile(viewerUrls.get(i));
+                        byte[] data = (cf != null && cf.exists()
+                                && cf.length() > 0)
+                            ? java.nio.file.Files.readAllBytes(cf.toPath())
+                            : fetchImageSmart(viewerUrls.get(i), albumReferer);
+                        Bitmap bmp = decode(data);
+                        if (bmp == null) continue;
+                        android.graphics.pdf.PdfDocument.PageInfo info =
+                            new android.graphics.pdf.PdfDocument.PageInfo
+                                .Builder(bmp.getWidth(), bmp.getHeight(), i + 1)
+                                .create();
+                        android.graphics.pdf.PdfDocument.Page page =
+                            doc.startPage(info);
+                        page.getCanvas().drawBitmap(bmp, 0, 0, null);
+                        doc.finishPage(page);
+                        bmp.recycle();
+                        ok++;
+                    } catch (Exception ignored) {}
+                }
+                String name = sanitize(albumTitle) + viewerUrls.size()
+                    + "P.pdf";
+                android.content.ContentValues cv =
+                    new android.content.ContentValues();
+                cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME,
+                    name);
+                cv.put(android.provider.MediaStore.Downloads.MIME_TYPE,
+                    "application/pdf");
+                cv.put(android.provider.MediaStore.Downloads.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_DOWNLOADS);
+                android.net.Uri uri = getContentResolver().insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    cv);
+                try (java.io.OutputStream fos =
+                        getContentResolver().openOutputStream(uri)) {
+                    doc.writeTo(fos);
+                }
+                doc.close();
+                final int done = ok;
+                ui.post(() -> Toast.makeText(this,
+                    "PDF 导出完成 " + done + " 页，已保存到 Download/" + name,
+                    Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                ui.post(() -> Toast.makeText(this,
+                    "PDF 导出失败：" + e.getMessage(),
+                    Toast.LENGTH_LONG).show());
+            }
         });
     }
 
